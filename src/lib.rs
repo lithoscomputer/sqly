@@ -49,7 +49,7 @@ pub use database::{Database, DatabaseBuilder};
 pub use error::{Cause, ConstraintKind, DecodeKind, Error, Result};
 pub use lock::Lock;
 pub use mapped::MappedQuery;
-pub use options::{ConnectOptions, PostgresOptions, SqliteOptions, TlsMode};
+pub use options::{ConnectOptions, PostgresOptions, SqliteOptions, SqliteSynchronous, TlsMode};
 pub use query::{ExecuteResult, Query};
 pub use row::{FromRow, Row};
 #[cfg(feature = "ambient")]

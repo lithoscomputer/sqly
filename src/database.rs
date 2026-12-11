@@ -25,9 +25,13 @@ use sqlx::sqlite::SqliteJournalMode;
 #[cfg(feature = "sqlite")]
 use sqlx::sqlite::SqlitePoolOptions;
 #[cfg(feature = "sqlite")]
+use sqlx::sqlite::SqliteSynchronous as DriverSynchronous;
+#[cfg(feature = "sqlite")]
 use tokio::sync::Mutex;
 
 use crate::options::Options;
+#[cfg(feature = "sqlite")]
+use crate::options::SqliteSynchronous;
 use crate::{ConnectOptions, Error, FromRow, Query, Result, Row, Sql};
 
 /// A cheap-to-clone pool owner. The caller supplies a Tokio runtime.
@@ -125,6 +129,11 @@ impl DatabaseBuilder {
                         .read_only(options.read_only)
                         .foreign_keys(true)
                         .busy_timeout(options.busy_timeout)
+                        // Always set, so a SQLite build's compiled default cannot change it.
+                        .synchronous(match options.synchronous {
+                            SqliteSynchronous::Normal => DriverSynchronous::Normal,
+                            SqliteSynchronous::Full => DriverSynchronous::Full,
+                        })
                         .disable_statement_logging();
                     if options.wal {
                         driver = driver.journal_mode(SqliteJournalMode::Wal);

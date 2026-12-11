@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, fs, process};
 
-use sqly::{Database, DecodeKind, Error, Result, SqliteOptions};
+use sqly::{Database, DecodeKind, Error, Result, SqliteOptions, SqliteSynchronous};
 
 struct TempDirectory(PathBuf);
 impl TempDirectory {
@@ -48,6 +48,32 @@ async fn file_creation_wal_and_read_only_are_explicit() -> Result<()> {
         .await?
         .try_get("journal_mode")?;
     assert_eq!(mode, "wal");
+    let synchronous: i64 = db
+        .query("PRAGMA synchronous")
+        .fetch_one()
+        .await?
+        .try_get("synchronous")?;
+    assert_eq!(synchronous, 2, "FULL stays the default under WAL");
+    db.close().await;
+    let normal = SqliteOptions::new(&path).synchronous(SqliteSynchronous::Normal);
+    assert!(matches!(
+        Database::connect(normal.clone()).await,
+        Err(Error::Configuration { .. })
+    ));
+    let db = Database::builder()
+        .max_connections(2)
+        .connect(normal.wal(true))
+        .await?;
+    // Hold one connection so the second query opens another pooled connection.
+    let mut held = db.begin_write().await?;
+    held.query("SELECT 1").execute().await?;
+    let synchronous: i64 = db
+        .query("PRAGMA synchronous")
+        .fetch_one()
+        .await?
+        .try_get("synchronous")?;
+    assert_eq!(synchronous, 1);
+    held.rollback().await?;
     db.close().await;
     let db = Database::connect(SqliteOptions::new(&path).read_only(true)).await?;
     assert!(
