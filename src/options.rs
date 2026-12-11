@@ -30,6 +30,19 @@ pub struct SqliteOptions {
     pub(crate) read_only:    bool,
     pub(crate) wal:          bool,
     pub(crate) busy_timeout: Duration,
+    pub(crate) synchronous:  SqliteSynchronous,
+}
+/// SQLite's `synchronous` setting. `Full`, SQLite's default, syncs the disk on
+/// every commit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SqliteSynchronous {
+    /// Requires WAL. Commits survive an application crash; a power loss or
+    /// operating system crash can roll back the most recent commits but does
+    /// not corrupt the database.
+    Normal,
+    #[default]
+    Full,
 }
 impl ConnectOptions {
     pub fn as_sqlite(&self) -> Option<&SqliteOptions> {
@@ -60,6 +73,7 @@ impl SqliteOptions {
             read_only:    false,
             wal:          false,
             busy_timeout: Duration::from_secs(5),
+            synchronous:  SqliteSynchronous::Full,
         }
     }
     pub fn in_memory() -> Self {
@@ -84,6 +98,10 @@ impl SqliteOptions {
         self.busy_timeout = timeout;
         self
     }
+    pub fn synchronous(mut self, mode: SqliteSynchronous) -> Self {
+        self.synchronous = mode;
+        self
+    }
     pub(crate) fn validate(&self) -> Result<()> {
         if self.filename.as_os_str().is_empty() {
             return Err(Error::config("SQLite filename is required"));
@@ -100,6 +118,10 @@ impl SqliteOptions {
             || (self.read_only && (self.create || self.wal))
         {
             return Err(Error::config("conflicting SQLite options"));
+        }
+        // Without WAL, NORMAL can corrupt the database on power loss.
+        if self.synchronous == SqliteSynchronous::Normal && !self.wal {
+            return Err(Error::config("SQLite synchronous NORMAL requires WAL"));
         }
         if self.busy_timeout.as_millis() > i32::MAX as u128 {
             return Err(Error::config("SQLite busy timeout is too large"));
