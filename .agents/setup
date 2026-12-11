@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Prepares a fresh Amp orb: pinned Mise tools, the Rust style guide, Cargo
+# dependencies, and Docker with the pinned PostgreSQL test image.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+mise_version=2026.6.11
+# Keep in sync with bin/with-test-database.
+postgres_image='postgres@sha256:29ee7bb30d804447dc9a91fd0d74322ae1dc3a4072cc6346f70a5ed6e783b565'
+
+step() {
+  local started=$SECONDS
+  echo "==> $1"
+  shift
+  "$@"
+  echo "    done in $((SECONDS - started))s"
+}
+
+install_mise() {
+  if [[ $(mise --version 2>/dev/null) == "$mise_version "* ]]; then return; fi
+  curl -fsSL --compressed https://mise.run |
+    MISE_VERSION="v$mise_version" MISE_INSTALL_PATH="$HOME/.local/bin/mise" sh
+}
+
+persist_path() {
+  # Login bash reads ~/.bash_profile, and Amp keeps the PATH entries it adds.
+  # Mise shims select the versions pinned in mise.toml per directory.
+  local marker='# sqly: mise'
+  if ! grep -Fqx "$marker" "$HOME/.bash_profile" 2>/dev/null; then
+    printf '\n%s\nexport PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"\n' "$marker" >>"$HOME/.bash_profile"
+  fi
+}
+
+install_tools() {
+  mise trust --quiet mise.toml
+  mise install --locked --jobs=1
+}
+
+fetch_crates() {
+  mise exec -- cargo fetch --locked
+  mise exec -- cargo fetch --locked --manifest-path consumers/warehouse/Cargo.toml
+}
+
+prepare_docker() {
+  # Tests run PostgreSQL in Docker. Open the socket to the orb's single user so
+  # bin/with-test-database works without sudo; .agents/resume starts it.
+  local dropin=/etc/systemd/system/docker.socket.d/amp-orb.conf
+  if [[ ! -f $dropin ]]; then
+    sudo mkdir -p "$(dirname "$dropin")"
+    printf '[Socket]\nSocketMode=0666\n' | sudo tee "$dropin" >/dev/null
+    sudo systemctl daemon-reload
+    sudo systemctl stop docker.service docker.socket
+  fi
+  sudo systemctl enable --now --quiet docker.socket
+  if ! docker image inspect "$postgres_image" >/dev/null 2>&1; then
+    docker pull --quiet "$postgres_image"
+  fi
+}
+
+export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
+step "Install mise $mise_version" install_mise
+step "Persist mise on PATH" persist_path
+step "Install locked tools" install_tools
+step "Prepare the Rust style guide" mise run setup
+step "Fetch crates" fetch_crates
+step "Prepare Docker and the PostgreSQL test image" prepare_docker

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Starts Docker's socket so tests can create PostgreSQL; Docker itself starts
+# on first use.
+set -euo pipefail
+
+sudo systemctl start docker.socket
