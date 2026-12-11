@@ -1,6 +1,10 @@
+#[cfg(feature = "postgres")]
+use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(feature = "sqlite")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "postgres")]
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use sqlx::pool::PoolConnection;
 #[cfg(feature = "postgres")]
@@ -8,6 +12,8 @@ use sqlx::postgres::{PgArguments, PgStatement, PgTypeInfo};
 #[cfg(feature = "sqlite")]
 use sqlx::sqlite::{SqliteArguments, SqliteTypeInfo};
 use sqlx::{Arguments as _, Executor as _, Statement as _};
+#[cfg(feature = "postgres")]
+use sqlx::{AssertSqlSafe, Connection as _, SqlSafeStr as _, TypeInfo};
 
 use crate::database::Inner;
 use crate::error::Cause;
@@ -235,16 +241,63 @@ async fn sqlite_execute(
     Ok(output)
 }
 
+/// Parameter counts established per SQL text. Under the consecutive `$1`
+/// through `$N` contract the count depends on the text alone, so one check
+/// serves every connection and binding type.
 #[cfg(feature = "postgres")]
-async fn postgres_prepare(
+static PARAMETER_COUNTS: LazyLock<Mutex<HashMap<Box<str>, usize>>> = LazyLock::new(Mutex::default);
+
+#[cfg(feature = "postgres")]
+fn parameter_counts() -> MutexGuard<'static, HashMap<Box<str>, usize>> {
+    // Each update is a single insert, so a poisoned map is still consistent.
+    PARAMETER_COUNTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Count the parameters `sql` references. Probes can fail by design, so inside
+/// a transaction they run under an internal savepoint.
+#[cfg(feature = "postgres")]
+async fn postgres_check(
     connection: &mut sqlx::PgConnection,
-    sql: sqlx::SqlStr,
+    sql: &sqlx::SqlStr,
     types: &[PgTypeInfo],
-    actual: usize,
     in_transaction: bool,
-) -> Result<PgStatement> {
-    let statement = match (&mut *connection).prepare_with(sql.clone(), types).await {
-        Ok(statement) => statement,
+) -> Result<usize> {
+    if in_transaction {
+        sqlx::raw_sql("SAVEPOINT sqly_prepare")
+            .execute(&mut *connection)
+            .await
+            .map_err(Error::driver)?;
+    }
+    let counted = postgres_count(connection, sql, types, in_transaction).await;
+    if in_transaction {
+        if matches!(&counted, Err(Error::BindCount { .. })) {
+            sqlx::raw_sql("ROLLBACK TO SAVEPOINT sqly_prepare")
+                .execute(&mut *connection)
+                .await
+                .map_err(Error::driver)?;
+        }
+        if counted.is_ok() || matches!(&counted, Err(Error::BindCount { .. })) {
+            sqlx::raw_sql("RELEASE SAVEPOINT sqly_prepare")
+                .execute(&mut *connection)
+                .await
+                .map_err(Error::driver)?;
+        }
+    }
+    counted
+}
+
+#[cfg(feature = "postgres")]
+async fn postgres_count(
+    connection: &mut sqlx::PgConnection,
+    sql: &sqlx::SqlStr,
+    types: &[PgTypeInfo],
+    in_transaction: bool,
+) -> Result<usize> {
+    let actual = types.len();
+    let reported = match postgres_probe(connection, sql, types).await {
+        Ok(count) => count,
         Err(error) if indeterminate_parameter(&error) => {
             return Err(Error::BindCount {
                 expected: None,
@@ -253,15 +306,8 @@ async fn postgres_prepare(
         }
         Err(error) => return Err(Error::driver(error)),
     };
-    let expected = statement.parameters().map_or(0, |p| match p {
-        sqlx::Either::Left(types) => types.len(),
-        sqlx::Either::Right(count) => count,
-    });
-    if expected != actual {
-        return Err(Error::BindCount {
-            expected: Some(expected),
-            actual,
-        });
+    if reported != actual {
+        return Ok(reported);
     }
     // PostgreSQL includes unused trailing type hints in ParameterDescription.
     // Remove hints from the tail until the server either reports a referenced
@@ -270,15 +316,8 @@ async fn postgres_prepare(
     // the last referenced parameter under the dense-number caller contract.
     let mut referenced = actual;
     for hint_count in (0..actual).rev() {
-        match (&mut *connection)
-            .prepare_with(sql.clone(), &types[..hint_count])
-            .await
-        {
-            Ok(probe) => {
-                let count = probe.parameters().map_or(0, |p| match p {
-                    sqlx::Either::Left(types) => types.len(),
-                    sqlx::Either::Right(n) => n,
-                });
+        match postgres_probe(connection, sql, &types[..hint_count]).await {
+            Ok(count) => {
                 if count > hint_count {
                     referenced = count;
                     break;
@@ -298,13 +337,57 @@ async fn postgres_prepare(
             Err(error) => return Err(Error::driver(error)),
         }
     }
-    if referenced != actual {
-        return Err(Error::BindCount {
-            expected: Some(referenced),
-            actual,
-        });
+    Ok(referenced)
+}
+
+/// Prepare `sql` with `types` under its own statement text and return the
+/// parameter count PostgreSQL reports. SQLx caches statements by text, so the
+/// distinct text keeps probes apart from the statement that executes.
+#[cfg(feature = "postgres")]
+async fn postgres_probe(
+    connection: &mut sqlx::PgConnection,
+    sql: &sqlx::SqlStr,
+    types: &[PgTypeInfo],
+) -> sqlx::Result<usize> {
+    let hints = types
+        .iter()
+        .map(TypeInfo::name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let probe = format!("/* sqly parameter probe ({hints}) */\n{}", sql.as_str());
+    let statement = (&mut *connection)
+        .prepare_with(AssertSqlSafe(probe).into_sql_str(), types)
+        .await?;
+    Ok(statement.parameters().map_or(0, |p| match p {
+        sqlx::Either::Left(types) => types.len(),
+        sqlx::Either::Right(count) => count,
+    }))
+}
+
+/// Prepare `sql` for `types`, reusing the statement this connection cached.
+/// SQLx caches by SQL text alone, so a statement cached for other binding
+/// types is replaced rather than bound with mismatched values.
+#[cfg(feature = "postgres")]
+async fn postgres_prepare(
+    connection: &mut sqlx::PgConnection,
+    sql: sqlx::SqlStr,
+    types: &[PgTypeInfo],
+) -> Result<PgStatement> {
+    let statement = (&mut *connection)
+        .prepare_with(sql.clone(), types)
+        .await
+        .map_err(Error::driver)?;
+    if matches!(statement.parameters(), Some(sqlx::Either::Left(cached)) if cached == types) {
+        return Ok(statement);
     }
-    Ok(statement)
+    connection
+        .clear_cached_statements()
+        .await
+        .map_err(Error::driver)?;
+    (&mut *connection)
+        .prepare_with(sql, types)
+        .await
+        .map_err(Error::driver)
 }
 
 #[cfg(feature = "postgres")]
@@ -587,26 +670,19 @@ async fn postgres_statement(
     in_transaction: bool,
 ) -> Result<PgStatement> {
     let actual = types.len();
-    if in_transaction {
-        sqlx::raw_sql("SAVEPOINT sqly_prepare")
-            .execute(&mut *connection)
-            .await
-            .map_err(Error::driver)?;
+    let known = parameter_counts().get(sql.as_str()).copied();
+    let expected = if let Some(expected) = known {
+        expected
+    } else {
+        let expected = postgres_check(connection, &sql, types, in_transaction).await?;
+        parameter_counts().insert(sql.as_str().into(), expected);
+        expected
+    };
+    if expected != actual {
+        return Err(Error::BindCount {
+            expected: Some(expected),
+            actual,
+        });
     }
-    let prepared = postgres_prepare(connection, sql, types, actual, in_transaction).await;
-    if in_transaction {
-        if matches!(&prepared, Err(Error::BindCount { .. })) {
-            sqlx::raw_sql("ROLLBACK TO SAVEPOINT sqly_prepare")
-                .execute(&mut *connection)
-                .await
-                .map_err(Error::driver)?;
-        }
-        if prepared.is_ok() || matches!(&prepared, Err(Error::BindCount { .. })) {
-            sqlx::raw_sql("RELEASE SAVEPOINT sqly_prepare")
-                .execute(&mut *connection)
-                .await
-                .map_err(Error::driver)?;
-        }
-    }
-    prepared
+    postgres_prepare(connection, sql, types).await
 }
