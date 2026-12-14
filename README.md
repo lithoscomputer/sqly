@@ -6,7 +6,7 @@ Connections, buffered and streaming queries, portable values, explicit transacti
 
 ## Querying
 
-Enable `sqlite`, `postgres`, or both. Default features are empty.
+Enable `sqlite`, `postgres`, or both. Default features are empty. `sqlite` compiles a bundled SQLite without extension loading.
 
 ```rust
 use sqly::{Database, SqliteOptions};
