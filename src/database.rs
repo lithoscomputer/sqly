@@ -175,6 +175,12 @@ impl DatabaseBuilder {
                         .connect_with(driver)
                         .await
                         .map_err(Error::driver)?;
+                    if options.wal
+                        && let Err(error) = require_wal(&pool).await
+                    {
+                        pool.close().await;
+                        return Err(error);
+                    }
                     Ok(Database {
                         inner: Arc::new(Inner::Sqlite { pool, keeper }),
                     })
@@ -308,6 +314,21 @@ impl Database {
         Ok(())
     }
 }
+/// SQLite keeps its old journal mode, without an error, when it cannot enable
+/// WAL, such as on a VFS without shared-memory locking. WAL is stored in the
+/// database file, so checking one connection covers the pool.
+#[cfg(feature = "sqlite")]
+async fn require_wal(pool: &sqlx::SqlitePool) -> Result<()> {
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(pool)
+        .await
+        .map_err(Error::driver)?;
+    if mode.eq_ignore_ascii_case("wal") {
+        Ok(())
+    } else {
+        Err(Error::config("SQLite could not enable WAL"))
+    }
+}
 impl fmt::Debug for Database {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Database(<redacted>)")
@@ -317,6 +338,8 @@ impl fmt::Debug for Database {
 #[cfg(test)]
 #[cfg(feature = "sqlite")]
 mod tests {
+    use std::{env, fs};
+
     use tokio::task;
 
     use super::*;
@@ -330,6 +353,33 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wal_that_sqlite_silently_refuses_is_a_configuration_error() -> Result<()> {
+        let path = env::temp_dir().join(format!("sqly-no-wal-{}.sqlite", process::id()));
+        // This VFS has no shared-memory locking, so SQLite keeps the rollback
+        // journal and returns no error, as on some network filesystems.
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true)
+                    .vfs("unix-dotfile")
+                    .journal_mode(SqliteJournalMode::Wal),
+            )
+            .await
+            .map_err(Error::driver)?;
+        let result = require_wal(&pool).await;
+        pool.close().await;
+        let _ = fs::remove_file(&path);
+        assert!(matches!(
+            result,
+            Err(Error::Configuration {
+                reason: "SQLite could not enable WAL",
+            })
+        ));
+        Ok(())
+    }
     #[tokio::test]
     async fn keeper_preserves_data_after_query_connection_replacement() -> Result<()> {
         let db = Database::connect(SqliteOptions::in_memory()).await?;

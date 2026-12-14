@@ -114,7 +114,11 @@ impl SqliteOptions {
                 "use in_memory for memory databases; file URIs are reserved",
             ));
         }
-        if (self.memory && (self.read_only || self.wal || self.create))
+        if (self.memory
+            && (self.read_only
+                || self.wal
+                || self.create
+                || self.synchronous == SqliteSynchronous::Normal))
             || (self.read_only && (self.create || self.wal))
         {
             return Err(Error::config("conflicting SQLite options"));

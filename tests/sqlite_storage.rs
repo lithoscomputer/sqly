@@ -58,7 +58,15 @@ async fn file_creation_wal_and_read_only_are_explicit() -> Result<()> {
     let normal = SqliteOptions::new(&path).synchronous(SqliteSynchronous::Normal);
     assert!(matches!(
         Database::connect(normal.clone()).await,
-        Err(Error::Configuration { .. })
+        Err(Error::Configuration {
+            reason: "SQLite synchronous NORMAL requires WAL",
+        })
+    ));
+    assert!(matches!(
+        Database::connect(SqliteOptions::in_memory().synchronous(SqliteSynchronous::Normal)).await,
+        Err(Error::Configuration {
+            reason: "conflicting SQLite options",
+        })
     ));
     let db = Database::builder()
         .max_connections(2)
