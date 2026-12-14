@@ -209,6 +209,61 @@ async fn lost_acknowledgement_and_cancelled_commit_can_accompany_committed_write
     Ok(())
 }
 
+async fn open_statements(tx: &mut sqly::Transaction) -> Result<i64> {
+    tx.query("SELECT count(*) AS open FROM pg_prepared_statements")
+        .fetch_one()
+        .await?
+        .try_get("open")
+}
+
+#[tokio::test]
+async fn repeated_statements_reuse_their_prepared_statement() -> Result<()> {
+    let db = Database::connect(url().as_str()).await?;
+    let mut tx = db.begin_write().await?;
+    let run = async |tx: &mut sqly::Transaction| -> Result<i64> {
+        tx.query("SELECT $1 + 1 AS value")
+            .bind(41_i64)
+            .fetch_one()
+            .await?
+            .try_get("value")
+    };
+    assert_eq!(run(&mut tx).await?, 42);
+    open_statements(&mut tx).await?;
+    let before = open_statements(&mut tx).await?;
+    for _ in 0..20 {
+        assert_eq!(run(&mut tx).await?, 42);
+    }
+    assert_eq!(open_statements(&mut tx).await?, before);
+    tx.commit().await?;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_connection_rebinds_the_same_sql_with_other_counts_and_types() -> Result<()> {
+    let db = Database::connect(url().as_str()).await?;
+    let mut tx = db.begin_write().await?;
+    let sql = "SELECT $1 AS value";
+    let row = tx.query(sql).bind(3_i64).fetch_one().await?;
+    assert_eq!(row.try_get::<i64>("value")?, 3);
+    assert!(matches!(
+        tx.query(sql).bind(1_i64).bind(2_i64).fetch_one().await,
+        Err(Error::BindCount {
+            expected: Some(1),
+            actual:   2,
+        })
+    ));
+    // A float has the same width as the cached BIGINT parameter, so binding it
+    // to the cached statement would return a reinterpreted integer.
+    let row = tx.query(sql).bind(2.5_f64).fetch_one().await?;
+    assert_eq!(row.try_get::<f64>("value")?.to_bits(), 2.5_f64.to_bits());
+    let row = tx.query(sql).bind("text").fetch_one().await?;
+    assert_eq!(row.try_get::<String>("value")?, "text");
+    tx.commit().await?;
+    db.close().await;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn percent_encoded_socket_directory_connects_to_postgres() -> Result<()> {

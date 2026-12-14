@@ -197,7 +197,9 @@ impl DatabaseBuilder {
                         .username(&options.username)
                         .password(&options.password)
                         .application_name(&options.application_name)
-                        .statement_cache_capacity(0)
+                        // Statements and parameter probes share this per-connection
+                        // cache; evicted statements are closed on the server.
+                        .statement_cache_capacity(256)
                         .ssl_mode(match options.tls {
                             crate::TlsMode::VerifyFull => PgSslMode::VerifyFull,
                             crate::TlsMode::Disable => PgSslMode::Disable,
