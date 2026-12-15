@@ -418,6 +418,15 @@ mod behavior {
             [1, 2, 3]
         );
         assert_eq!(list(&[], Some(hostile), false).fetch_all().await?, [3]);
+        assert_eq!(
+            db.query("SELECT id FROM sqly_core_runs")
+                .try_map(|row| row.try_get::<i64>("id"))
+                .push(" WHERE status = ")
+                .push_bind("failed")
+                .fetch_all()
+                .await?,
+            [2]
+        );
         for _ in 0..2 {
             assert_eq!(list(&["failed"], Some("a"), false).fetch_all().await?, [2]);
         }
