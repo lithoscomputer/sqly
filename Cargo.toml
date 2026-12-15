@@ -10,7 +10,7 @@ include = ["/src/**", "/tests/**", "/Cargo.toml", "/Cargo.lock", "/README.md", "
 
 [features]
 default = []
-sqlite = ["sqlx/sqlite"]
+sqlite = ["sqlx/sqlite-bundled"]
 postgres = ["sqlx/postgres"]
 uuid = ["dep:uuid", "sqlx/uuid"]
 time = ["dep:time", "sqlx/time"]
@@ -19,21 +19,21 @@ migrate = ["dep:sha2"]
 ambient = ["tokio/sync"]
 
 [dependencies]
-async-stream = "=0.3.6"
-futures-core = "=0.3.33"
-futures-util = { version = "=0.3.33", default-features = false, features = ["std", "async-await"] }
+async-stream = "0.3"
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 log = { version = "0.4", default-features = false }
-sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-ring"] }
-tokio = { version = "=1.53.1", default-features = false, features = ["sync"] }
-url = "=2.5.8"
-percent-encoding = "=2.3.2"
-uuid = { version = "=1.24.0", optional = true }
-time = { version = "=0.3.55", features = ["formatting", "parsing"], optional = true }
-serde_json = { version = "=1.0.151", optional = true }
-sha2 = { version = "=0.10.9", optional = true }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring"] }
+tokio = { version = "1", default-features = false, features = ["sync"] }
+url = "2"
+percent-encoding = "2"
+uuid = { version = "1", optional = true }
+time = { version = "0.3", features = ["formatting", "parsing"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
-tokio = { version = "=1.53.1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [lints.rust]
