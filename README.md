@@ -40,18 +40,19 @@ TODO(human): What application need led to sqly, and why did using SQLx directly 
 ## What does it do?
 
 - Connect through a pool and run parameterized queries with buffered or streamed results.
+- Assemble statements at run time from static SQL fragments and bound values.
 - Map rows and application types through `FromRow`, `Encode`, `Decode`, or a fallible closure.
 - Run explicit write transactions and lock existing rows.
 - Share a write transaction across store methods with optional task-local scopes.
 - Apply namespaced migrations and adopt an existing migration ledger.
 
-**Out of scope:** sqly does not generate SQL or retry writes automatically. Your application supplies the Tokio runtime, schema, SQL, and transaction policy.
+**Out of scope:** sqly does not write SQL for you or retry writes automatically; it only appends placeholders for values you bind with `push_bind`. Your application supplies the Tokio runtime, schema, SQL, and transaction policy.
 
 No features are enabled by default. Enable at least one database driver to connect.
 
 | Feature | Default | Enables |
 |---|---|---|
-| `sqlite` | No | SQLite connections |
+| `sqlite` | No | SQLite connections through a bundled SQLite, without extension loading |
 | `postgres` | No | PostgreSQL connections |
 | `uuid` | No | UUID values |
 | `time` | No | Timestamp values from the `time` crate |

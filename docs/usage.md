@@ -13,7 +13,7 @@ Examples use an in-memory SQLite database and the Tokio runtime configured in th
 
 ## Querying
 
-Enable `sqlite`, `postgres`, or both. Default features are empty.
+Enable `sqlite`, `postgres`, or both. Default features are empty. `sqlite` compiles a bundled SQLite without extension loading.
 
 For a complete first query, see the [README example](https://github.com/lithoscomputer/sqly#sqly).
 
@@ -46,7 +46,9 @@ Mapping errors follow the same buffered and streaming cleanup rules as `FromRow`
 
 SQL must be static and contain one statement. Use `$1` through `$N`, in numeric binding order, with every number present. References may repeat or appear out of order. Use `Sql::dialects(sqlite, postgres)` for a declared dialect difference. Sqly trusts application SQL and does not tokenize, rewrite, or police statements.
 
-Parameter count checks require preparation I/O. PostgreSQL preparation includes additional type-hint probes to reject unused trailing bindings. `BindCount` reports an unknown expected count when the server cannot infer a missing parameter's type.
+To vary a statement's shape at run time, such as optional filters or a chosen sort, extend a query with `push`, which accepts only static fragments or `Sql` pairs, and `push_bind`, which appends the next placeholder and binds its value. Request data therefore reaches SQL only as bound values. A query that uses `push_bind` binds every value with it; `bind` or a hand-written `$N` in such a query fails with `MixedPlaceholders`.
+
+Parameter count checks require preparation I/O. PostgreSQL preparation includes additional type-hint probes to reject unused trailing bindings. These probes run the first time the process uses each SQL text; later queries compare the binding count locally and reuse each connection's prepared statement. The process remembers counts for the 4,096 most recently used texts. `BindCount` reports an unknown expected count when the server cannot infer a missing parameter's type.
 
 `uuid`, `time`, and `json` enable value integrations. SQLite stores UUIDs as canonical text, instants as UTC text with six fractional digits, and JSON as text. PostgreSQL uses native UUID, TIMESTAMPTZ, and JSONB types.
 
@@ -142,13 +144,15 @@ Stop old runners before adoption; an old binary must not advance its separate le
 
 ## Connections
 
-Use a database URL (`&str`, `String`, or `&String`) or explicit `SqliteOptions` / `PostgresOptions`. `Database::builder()` configures pool size and acquisition timeout. Defaults are five connections and a 30-second acquisition timeout.
+Use a database URL (`&str`, `String`, or `&String`) or explicit `SqliteOptions` / `PostgresOptions`. `Database::builder()` configures pool size, acquisition timeout, and slow-statement logging. Defaults are five connections, a 30-second acquisition timeout, and no statement logging. `log_slow_statements(threshold)` has SQLx warn on the `sqlx::query` target about statements that take at least `threshold`, including connection setup.
 
 Managed in-memory SQLite uses one query connection and a separate private keeper so connection replacement does not erase committed data. `ConnectOptions::as_sqlite` and `as_postgres` expose the sqly-owned settings. `SqliteOptions::filename` returns a file path, or `None` for in-memory storage, so applications can apply their own directory policy.
 
-SQLite foreign keys are enabled. File creation, read-only mode, and WAL are explicit options.
+SQLite foreign keys are enabled. File creation, read-only mode, and WAL are explicit options. Connecting with WAL fails if SQLite cannot enable it, such as on a filesystem without shared-memory locking.
 
-URLs support `mode=ro|rw|rwc|memory`; use option methods for WAL and busy timeout. `SqliteOptions::new(path)` accepts plain file paths; use `in_memory()` for isolated memory databases.
+`synchronous` defaults to `FULL`, which syncs the disk on every commit. `SqliteSynchronous::Normal` syncs only at WAL checkpoints: commits survive an application crash, and a power loss can roll back the most recent ones without corrupting the database. It requires WAL.
+
+URLs support `mode=ro|rw|rwc|memory`; use option methods for WAL, synchronous, and busy timeout. `SqliteOptions::new(path)` accepts plain file paths; use `in_memory()` for isolated memory databases.
 
 PostgreSQL requires an explicit host or Unix-socket directory, database, and username. A host starting with `/` selects a socket directory; URLs percent-encode that directory in the host field.
 
@@ -160,4 +164,4 @@ Sqly does not merge PostgreSQL environment settings or password files. `PGOPTION
 
 Other SQLx environment defaults are overwritten with sqly's explicit values.
 
-Options, queries, and top-level errors redact sensitive contents in formatting. Error source chains retain diagnostic causes and may contain server data. Do not expose those chains directly to clients.
+Options, queries, and top-level errors redact sensitive contents in formatting. Opted-in slow-statement warnings include statement text but never bound values. Error source chains retain diagnostic causes and may contain server data. Do not expose those chains directly to clients.
