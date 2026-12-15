@@ -1,11 +1,11 @@
-#[cfg(feature = "postgres")]
-use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(feature = "sqlite")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "postgres")]
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+#[cfg(feature = "postgres")]
+use hashlink::LruCache;
 use sqlx::pool::PoolConnection;
 #[cfg(feature = "postgres")]
 use sqlx::postgres::{PgArguments, PgStatement, PgTypeInfo};
@@ -237,29 +237,27 @@ async fn sqlite_execute(
 
 /// Parameter counts established per SQL text. Under the consecutive `$1`
 /// through `$N` contract the count depends on the text alone, so one check
-/// serves every connection and binding type.
+/// serves every connection and binding type. Assembled SQL can vary at run
+/// time, so the least recently used text is forgotten beyond the limit.
 #[cfg(feature = "postgres")]
-static PARAMETER_COUNTS: LazyLock<Mutex<HashMap<Box<str>, usize>>> = LazyLock::new(Mutex::default);
+static PARAMETER_COUNTS: LazyLock<Mutex<LruCache<Box<str>, usize>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(PARAMETER_COUNT_LIMIT)));
 
 #[cfg(feature = "postgres")]
-fn parameter_counts() -> MutexGuard<'static, HashMap<Box<str>, usize>> {
+const PARAMETER_COUNT_LIMIT: usize = 4096;
+
+#[cfg(feature = "postgres")]
+fn parameter_counts() -> MutexGuard<'static, LruCache<Box<str>, usize>> {
     // Each update is a single insert, so a poisoned map is still consistent.
     PARAMETER_COUNTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Upper bound on remembered SQL texts. Assembled SQL can vary at run time;
-/// texts beyond the bound are checked again on each use instead.
+/// Look up a remembered count and mark the text as recently used.
 #[cfg(feature = "postgres")]
-const PARAMETER_COUNT_LIMIT: usize = 4096;
-
-#[cfg(feature = "postgres")]
-fn remember_parameter_count(sql: &str, count: usize) {
-    let mut counts = parameter_counts();
-    if counts.len() < PARAMETER_COUNT_LIMIT {
-        counts.insert(sql.into(), count);
-    }
+fn known_parameter_count(sql: &str) -> Option<usize> {
+    parameter_counts().get(sql).copied()
 }
 
 /// Count the parameters `sql` references. Probes can fail by design, so inside
@@ -669,12 +667,12 @@ async fn postgres_statement(
     in_transaction: bool,
 ) -> Result<PgStatement> {
     let actual = types.len();
-    let known = parameter_counts().get(sql.as_str()).copied();
+    let known = known_parameter_count(sql.as_str());
     let expected = if let Some(expected) = known {
         expected
     } else {
         let expected = postgres_check(connection, &sql, types, in_transaction).await?;
-        remember_parameter_count(sql.as_str(), expected);
+        parameter_counts().insert(sql.as_str().into(), expected);
         expected
     };
     if expected != actual {
@@ -691,12 +689,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parameter_count_memory_stops_growing_at_its_limit() {
-        for index in 0..=PARAMETER_COUNT_LIMIT {
-            remember_parameter_count(&format!("SELECT {index}"), 0);
+    fn parameter_count_memory_forgets_the_least_recently_used_text() {
+        for index in 0..PARAMETER_COUNT_LIMIT {
+            parameter_counts().insert(format!("SELECT {index}").into(), 0);
         }
+        assert_eq!(known_parameter_count("SELECT 0"), Some(0));
+        parameter_counts().insert("SELECT newest".into(), 0);
         let counts = parameter_counts();
         assert_eq!(counts.len(), PARAMETER_COUNT_LIMIT);
-        assert!(!counts.contains_key(format!("SELECT {PARAMETER_COUNT_LIMIT}").as_str()));
+        assert!(counts.contains_key("SELECT 0"));
+        assert!(counts.contains_key("SELECT newest"));
+        assert!(!counts.contains_key("SELECT 1"));
     }
 }

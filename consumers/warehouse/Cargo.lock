@@ -1085,6 +1085,7 @@ dependencies = [
  "async-stream",
  "futures-core",
  "futures-util",
+ "hashlink",
  "percent-encoding",
  "sha2 0.10.9",
  "sqlx",

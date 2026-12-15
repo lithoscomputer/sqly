@@ -11,7 +11,7 @@ include = ["/src/**", "/tests/**", "/Cargo.toml", "/Cargo.lock", "/README.md", "
 [features]
 default = []
 sqlite = ["sqlx/sqlite-bundled"]
-postgres = ["sqlx/postgres"]
+postgres = ["dep:hashlink", "sqlx/postgres"]
 uuid = ["dep:uuid", "sqlx/uuid"]
 time = ["dep:time", "sqlx/time"]
 json = ["dep:serde_json", "sqlx/json"]
@@ -22,6 +22,7 @@ ambient = ["tokio/sync"]
 async-stream = "0.3"
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+hashlink = { version = "0.11", optional = true }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring"] }
 tokio = { version = "1", default-features = false, features = ["sync"] }
 url = "2"
