@@ -112,7 +112,7 @@ The `_sqly_migrations` ledger keys rows by namespace and version. A pending batc
 
 ## Connections
 
-Use a database URL (`&str`, `String`, or `&String`) or explicit `SqliteOptions` / `PostgresOptions`. `Database::builder()` configures pool size and acquisition timeout. Defaults are five connections and a 30-second acquisition timeout. Managed in-memory SQLite uses one query connection and a separate private keeper so connection replacement does not erase committed data. `ConnectOptions::as_sqlite` and `as_postgres` expose the sqly-owned settings. `SqliteOptions::filename` returns a file path, or `None` for in-memory storage, so applications can apply their own directory policy.
+Use a database URL (`&str`, `String`, or `&String`) or explicit `SqliteOptions` / `PostgresOptions`. `Database::builder()` configures pool size, acquisition timeout, and slow-statement logging. Defaults are five connections, a 30-second acquisition timeout, and no statement logging. `log_slow_statements(threshold)` has SQLx warn on the `sqlx::query` target about statements that take at least `threshold`, including connection setup. Managed in-memory SQLite uses one query connection and a separate private keeper so connection replacement does not erase committed data. `ConnectOptions::as_sqlite` and `as_postgres` expose the sqly-owned settings. `SqliteOptions::filename` returns a file path, or `None` for in-memory storage, so applications can apply their own directory policy.
 
 SQLite foreign keys are enabled. File creation, read-only mode, and WAL are explicit options. Connecting with WAL fails if SQLite cannot enable it, such as on a filesystem without shared-memory locking. `synchronous` defaults to `FULL`, which syncs the disk on every commit. `SqliteSynchronous::Normal` syncs only at WAL checkpoints: commits survive an application crash, and a power loss can roll back the most recent ones without corrupting the database. It requires WAL. URLs support `mode=ro|rw|rwc|memory`; use option methods for WAL, synchronous, and busy timeout. `SqliteOptions::new(path)` accepts plain file paths; use `in_memory()` for isolated memory databases.
 
@@ -120,7 +120,7 @@ PostgreSQL requires an explicit host or Unix-socket directory, database, and use
 
 Sqly does not merge PostgreSQL environment settings or password files. `PGOPTIONS`, `PGSSLROOTCERT`, `PGSSLCERT`, and `PGSSLKEY` must be unset because SQLx cannot clear these inherited fields through its public API; sqly rejects such configuration before connecting. Use explicit options instead. Other SQLx environment defaults are overwritten with sqly's explicit values.
 
-Options, queries, and top-level errors redact sensitive contents in formatting. Error source chains retain diagnostic causes and may contain server data. Do not expose those chains directly to clients.
+Options, queries, and top-level errors redact sensitive contents in formatting. Opted-in slow-statement warnings include statement text but never bound values. Error source chains retain diagnostic causes and may contain server data. Do not expose those chains directly to clients.
 
 ## Development
 
