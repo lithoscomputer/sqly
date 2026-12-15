@@ -1,8 +1,8 @@
 use std::{fmt, result};
 
-use sqlx::SqlStr;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 use sqlx::pool::PoolConnection;
+use sqlx::{SqlSafeStr, SqlStr};
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 use crate::database::Inner;
@@ -11,6 +11,8 @@ use crate::driver;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 use crate::error::Cause;
 use crate::query::{Mode, Output};
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "migrate"))]
+use crate::sql::sql_str;
 use crate::stream::Cursor;
 use crate::value::private::Value;
 use crate::{Database, Error, FromRow, Lock, Query, Result, Row, Sql};
@@ -151,14 +153,13 @@ impl Transaction {
         let _ = sql;
         let text = match &self.connection {
             #[cfg(feature = "sqlite")]
-            Connection::Sqlite(_) => sql.sqlite,
+            Connection::Sqlite(_) => sql_str(sql.sqlite),
             #[cfg(feature = "postgres")]
-            Connection::Postgres(_) => sql.postgres,
+            Connection::Postgres(_) => sql_str(sql.postgres),
             #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
-            _ => "",
+            _ => SqlStr::from_static(""),
         };
-        self.run_statement(SqlStr::from_static(text), values, mode)
-            .await
+        self.run_statement(text, values, mode).await
     }
     pub(crate) async fn run_statement(
         &mut self,
@@ -218,7 +219,7 @@ impl Transaction {
         } else {
             sql.sqlite
         };
-        self.control(text).await.map_err(driver_error)?;
+        self.control(sql_str(text)).await.map_err(driver_error)?;
         self.aborted = false;
         Ok(())
     }
@@ -229,9 +230,9 @@ impl Transaction {
             self.db.check_lease().await?;
             let mut rows: Cursor<'_> = match &mut self.connection {
                 #[cfg(feature = "sqlite")]
-                Connection::Sqlite(connection) => driver::sqlite_rows(connection, SqlStr::from_static(sql.sqlite), values),
+                Connection::Sqlite(connection) => driver::sqlite_rows(connection, sql_str(sql.sqlite), values),
                 #[cfg(feature = "postgres")]
-                Connection::Postgres(connection) => driver::postgres_rows(connection, SqlStr::from_static(sql.postgres), values, true),
+                Connection::Postgres(connection) => driver::postgres_rows(connection, sql_str(sql.postgres), values, true),
                 #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
                 _ => { let _ = (sql, values); Box::pin(futures_util::stream::empty()) },
             };
@@ -243,7 +244,7 @@ impl Transaction {
             self.aborted = false;
         })
     }
-    async fn control(&mut self, sql: &'static str) -> result::Result<(), sqlx::Error> {
+    async fn control(&mut self, sql: impl SqlSafeStr) -> result::Result<(), sqlx::Error> {
         match &mut self.connection {
             #[cfg(feature = "sqlite")]
             Connection::Sqlite(connection) => {
