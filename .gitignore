@@ -5,3 +5,5 @@
 /target/
 /dist-release/
 /tmp/
+
+/.amp/portals/*

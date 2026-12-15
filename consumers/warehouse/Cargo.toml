@@ -14,7 +14,7 @@ postgres = ["sqly/postgres"]
 
 [dependencies]
 sqly = { path = "../..", default-features = false, features = ["ambient", "migrate"] }
-futures-util = { version = "=0.3.33", default-features = false, features = ["std", "async-await"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 
 [dev-dependencies]
-tokio = { version = "=1.53.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

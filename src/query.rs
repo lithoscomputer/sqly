@@ -7,6 +7,8 @@ use crate::ScopedDatabase;
 use crate::database::Inner;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 use crate::driver;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+use crate::sql::sql_str;
 use crate::value::private::Value;
 use crate::{Database, Encode, Error, FromRow, Result, Row, Sql, Transaction};
 
@@ -18,6 +20,8 @@ pub struct Query<'a, T> {
     pub(crate) sql:    Sql,
     pub(crate) values: Vec<Value>,
     pub(crate) error:  Option<Error>,
+    /// Set by the first `push_bind`; every value then comes from `push_bind`.
+    assembled:         bool,
     marker:            PhantomData<fn() -> T>,
 }
 pub(crate) enum Target<'a> {
@@ -54,6 +58,7 @@ impl<'a, T> Query<'a, T> {
             sql,
             values: Vec::new(),
             error: None,
+            assembled: false,
             marker: PhantomData,
         }
     }
@@ -65,6 +70,7 @@ impl<'a, T> Query<'a, T> {
             sql,
             values: Vec::new(),
             error: None,
+            assembled: false,
             marker: PhantomData,
         }
     }
@@ -81,8 +87,16 @@ impl<'a, T> Query<'a, T> {
         query
     }
     /// Convert a parameter into owned storage now; surface the first failure
-    /// before I/O.
+    /// before I/O. A query that uses `push_bind` cannot also use `bind`.
     pub fn bind(mut self, value: impl Encode) -> Self {
+        if self.assembled {
+            self.fail(Error::MixedPlaceholders);
+        } else {
+            self.add(value);
+        }
+        self
+    }
+    fn add(&mut self, value: impl Encode) {
         if self.error.is_none() {
             match value
                 .encode()
@@ -92,6 +106,73 @@ impl<'a, T> Query<'a, T> {
                 Err(e) => self.error = Some(e.at_parameter(self.values.len() + 1)),
             }
         }
+    }
+    fn fail(&mut self, error: Error) {
+        self.error.get_or_insert(error);
+    }
+    /// Append a static fragment, such as an optional filter or a sort, to
+    /// assemble SQL at run time. Fragments accept only `&'static str` or a
+    /// `Sql` pair, so request data reaches the statement only through
+    /// `push_bind` or `bind`. Each distinct assembled text is a distinct
+    /// statement, so assemble from a bounded set of fragments.
+    ///
+    /// ```
+    /// # async fn example(db: &sqly::Database, parent: Option<i64>) -> sqly::Result<()> {
+    /// let mut query = db
+    ///     .query("SELECT id FROM runs WHERE archived = ")
+    ///     .push_bind(false);
+    /// if let Some(parent) = parent {
+    ///     query = query.push(" AND parent_id = ").push_bind(parent);
+    /// }
+    /// let rows = query.push(" ORDER BY id DESC").fetch_all().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Text built at run time does not compile as a fragment:
+    ///
+    /// ```compile_fail
+    /// # fn example(db: &sqly::Database, title: &str) {
+    /// let query = db.query("SELECT id FROM runs WHERE title = ").push(format!("'{title}'"));
+    /// # }
+    /// ```
+    #[cfg_attr(
+        not(any(feature = "sqlite", feature = "postgres")),
+        expect(unused_mut, reason = "builds without a backend store no SQL text")
+    )]
+    pub fn push(mut self, sql: impl Into<Sql>) -> Self {
+        let sql = sql.into();
+        #[cfg(any(feature = "sqlite", feature = "postgres"))]
+        {
+            if self.assembled && sql.has_placeholder() {
+                self.fail(Error::MixedPlaceholders);
+            }
+            self.sql.push(&sql);
+        }
+        #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+        let _ = sql;
+        self
+    }
+    /// Append the next numbered placeholder and bind `value` to it.
+    ///
+    /// sqly does not parse SQL, so it cannot tell which numbers hand-written
+    /// placeholders use. A query that uses `push_bind` therefore binds every
+    /// value with it: calling `bind`, or including `$` followed by a digit in
+    /// any fragment, even inside a literal or comment, fails with
+    /// `MixedPlaceholders` before I/O.
+    pub fn push_bind(mut self, value: impl Encode) -> Self {
+        if !self.assembled {
+            self.assembled = true;
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            let written = self.sql.has_placeholder();
+            #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+            let written = false;
+            if written || !self.values.is_empty() {
+                self.fail(Error::MixedPlaceholders);
+            }
+        }
+        #[cfg(any(feature = "sqlite", feature = "postgres"))]
+        self.sql.push_placeholder(self.values.len() + 1);
+        self.add(value);
         self
     }
     pub(crate) async fn run(self, mode: Mode) -> Result<Output> {
@@ -123,11 +204,11 @@ impl<'a, T> Query<'a, T> {
             }
             #[cfg(feature = "sqlite")]
             Inner::Sqlite { pool, .. } => {
-                driver::sqlite(pool, self.sql.sqlite, self.values, mode).await
+                driver::sqlite(pool, sql_str(self.sql.sqlite), self.values, mode).await
             }
             #[cfg(feature = "postgres")]
             Inner::Postgres(pool) => {
-                driver::postgres(pool, self.sql.postgres, self.values, mode).await
+                driver::postgres(pool, sql_str(self.sql.postgres), self.values, mode).await
             }
         }
     }

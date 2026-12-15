@@ -12,7 +12,7 @@ mise install --locked --jobs=1
 mise run setup
 ```
 
-The project uses Rust 2024 and Rust 1.94 as its minimum supported version. Mise pins the development compiler and nightly formatter. Dependency versions start from the previously validated SQLx 0.9 set. Before adding or updating a package, verify it was published at least 24 hours ago.
+The project uses Rust 2024 and Rust 1.94 as its minimum supported version. Mise pins the development compiler and nightly formatter. `Cargo.toml` declares dependencies as semver ranges, such as `tokio = "1"`, so applications choose the exact versions in their own lockfiles. sqly's `Cargo.lock` fixes the versions its own builds and tests use. Before adding or updating a package, verify it was published at least 24 hours ago.
 
 ## Common tasks
 

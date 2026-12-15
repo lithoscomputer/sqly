@@ -1,18 +1,25 @@
 use std::sync::Arc;
 #[cfg(feature = "sqlite")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "postgres")]
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+#[cfg(feature = "postgres")]
+use hashlink::LruCache;
 use sqlx::pool::PoolConnection;
 #[cfg(feature = "postgres")]
 use sqlx::postgres::{PgArguments, PgStatement, PgTypeInfo};
 #[cfg(feature = "sqlite")]
 use sqlx::sqlite::{SqliteArguments, SqliteTypeInfo};
 use sqlx::{Arguments as _, Executor as _, Statement as _};
+#[cfg(feature = "postgres")]
+use sqlx::{AssertSqlSafe, Connection as _, SqlSafeStr as _, TypeInfo};
 
 use crate::database::Inner;
 use crate::error::Cause;
 use crate::query::{Mode, Output};
 use crate::row::Inner as RowInner;
+use crate::sql::sql_str;
 use crate::stream::Cursor;
 #[cfg(all(feature = "sqlite", feature = "time"))]
 use crate::value::private::timestamp;
@@ -131,7 +138,7 @@ fn sqlite_arguments(values: Vec<Value>) -> Result<(SqliteArguments, Vec<SqliteTy
 #[cfg(feature = "sqlite")]
 pub(crate) async fn sqlite(
     pool: &sqlx::Pool<sqlx::Sqlite>,
-    sql: &'static str,
+    sql: sqlx::SqlStr,
     values: Vec<Value>,
     mode: Mode,
 ) -> Result<Output> {
@@ -140,14 +147,7 @@ pub(crate) async fn sqlite(
         connection: pool.acquire().await.map_err(Error::driver)?,
         reusable:   false,
     };
-    let result = sqlite_execute(
-        &mut lease.connection,
-        sqlx::SqlStr::from_static(sql),
-        args,
-        types,
-        mode,
-    )
-    .await;
+    let result = sqlite_execute(&mut lease.connection, sql, args, types, mode).await;
     lease.reusable = result.is_ok() || matches!(&result, Err(Error::BindCount { .. }));
     result
 }
@@ -235,16 +235,74 @@ async fn sqlite_execute(
     Ok(output)
 }
 
+/// Parameter counts established per SQL text. Under the consecutive `$1`
+/// through `$N` contract the count depends on the text alone, so one check
+/// serves every connection and binding type. Assembled SQL can vary at run
+/// time, so the least recently used text is forgotten beyond the limit.
 #[cfg(feature = "postgres")]
-async fn postgres_prepare(
+static PARAMETER_COUNTS: LazyLock<Mutex<LruCache<Box<str>, usize>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(PARAMETER_COUNT_LIMIT)));
+
+#[cfg(feature = "postgres")]
+const PARAMETER_COUNT_LIMIT: usize = 4096;
+
+#[cfg(feature = "postgres")]
+fn parameter_counts() -> MutexGuard<'static, LruCache<Box<str>, usize>> {
+    // Each update is a single insert, so a poisoned map is still consistent.
+    PARAMETER_COUNTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Look up a remembered count and mark the text as recently used.
+#[cfg(feature = "postgres")]
+fn known_parameter_count(sql: &str) -> Option<usize> {
+    parameter_counts().get(sql).copied()
+}
+
+/// Count the parameters `sql` references. Probes can fail by design, so inside
+/// a transaction they run under an internal savepoint.
+#[cfg(feature = "postgres")]
+async fn postgres_check(
     connection: &mut sqlx::PgConnection,
-    sql: sqlx::SqlStr,
+    sql: &sqlx::SqlStr,
     types: &[PgTypeInfo],
-    actual: usize,
     in_transaction: bool,
-) -> Result<PgStatement> {
-    let statement = match (&mut *connection).prepare_with(sql.clone(), types).await {
-        Ok(statement) => statement,
+) -> Result<usize> {
+    if in_transaction {
+        sqlx::raw_sql("SAVEPOINT sqly_prepare")
+            .execute(&mut *connection)
+            .await
+            .map_err(Error::driver)?;
+    }
+    let counted = postgres_count(connection, sql, types, in_transaction).await;
+    if in_transaction {
+        if matches!(&counted, Err(Error::BindCount { .. })) {
+            sqlx::raw_sql("ROLLBACK TO SAVEPOINT sqly_prepare")
+                .execute(&mut *connection)
+                .await
+                .map_err(Error::driver)?;
+        }
+        if counted.is_ok() || matches!(&counted, Err(Error::BindCount { .. })) {
+            sqlx::raw_sql("RELEASE SAVEPOINT sqly_prepare")
+                .execute(&mut *connection)
+                .await
+                .map_err(Error::driver)?;
+        }
+    }
+    counted
+}
+
+#[cfg(feature = "postgres")]
+async fn postgres_count(
+    connection: &mut sqlx::PgConnection,
+    sql: &sqlx::SqlStr,
+    types: &[PgTypeInfo],
+    in_transaction: bool,
+) -> Result<usize> {
+    let actual = types.len();
+    let reported = match postgres_probe(connection, sql, types).await {
+        Ok(count) => count,
         Err(error) if indeterminate_parameter(&error) => {
             return Err(Error::BindCount {
                 expected: None,
@@ -253,15 +311,8 @@ async fn postgres_prepare(
         }
         Err(error) => return Err(Error::driver(error)),
     };
-    let expected = statement.parameters().map_or(0, |p| match p {
-        sqlx::Either::Left(types) => types.len(),
-        sqlx::Either::Right(count) => count,
-    });
-    if expected != actual {
-        return Err(Error::BindCount {
-            expected: Some(expected),
-            actual,
-        });
+    if reported != actual {
+        return Ok(reported);
     }
     // PostgreSQL includes unused trailing type hints in ParameterDescription.
     // Remove hints from the tail until the server either reports a referenced
@@ -270,15 +321,8 @@ async fn postgres_prepare(
     // the last referenced parameter under the dense-number caller contract.
     let mut referenced = actual;
     for hint_count in (0..actual).rev() {
-        match (&mut *connection)
-            .prepare_with(sql.clone(), &types[..hint_count])
-            .await
-        {
-            Ok(probe) => {
-                let count = probe.parameters().map_or(0, |p| match p {
-                    sqlx::Either::Left(types) => types.len(),
-                    sqlx::Either::Right(n) => n,
-                });
+        match postgres_probe(connection, sql, &types[..hint_count]).await {
+            Ok(count) => {
                 if count > hint_count {
                     referenced = count;
                     break;
@@ -298,13 +342,57 @@ async fn postgres_prepare(
             Err(error) => return Err(Error::driver(error)),
         }
     }
-    if referenced != actual {
-        return Err(Error::BindCount {
-            expected: Some(referenced),
-            actual,
-        });
+    Ok(referenced)
+}
+
+/// Prepare `sql` with `types` under its own statement text and return the
+/// parameter count PostgreSQL reports. SQLx caches statements by text, so the
+/// distinct text keeps probes apart from the statement that executes.
+#[cfg(feature = "postgres")]
+async fn postgres_probe(
+    connection: &mut sqlx::PgConnection,
+    sql: &sqlx::SqlStr,
+    types: &[PgTypeInfo],
+) -> sqlx::Result<usize> {
+    let hints = types
+        .iter()
+        .map(TypeInfo::name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let probe = format!("/* sqly parameter probe ({hints}) */\n{}", sql.as_str());
+    let statement = (&mut *connection)
+        .prepare_with(AssertSqlSafe(probe).into_sql_str(), types)
+        .await?;
+    Ok(statement.parameters().map_or(0, |p| match p {
+        sqlx::Either::Left(types) => types.len(),
+        sqlx::Either::Right(count) => count,
+    }))
+}
+
+/// Prepare `sql` for `types`, reusing the statement this connection cached.
+/// SQLx caches by SQL text alone, so a statement cached for other binding
+/// types is replaced rather than bound with mismatched values.
+#[cfg(feature = "postgres")]
+async fn postgres_prepare(
+    connection: &mut sqlx::PgConnection,
+    sql: sqlx::SqlStr,
+    types: &[PgTypeInfo],
+) -> Result<PgStatement> {
+    let statement = (&mut *connection)
+        .prepare_with(sql.clone(), types)
+        .await
+        .map_err(Error::driver)?;
+    if matches!(statement.parameters(), Some(sqlx::Either::Left(cached)) if cached == types) {
+        return Ok(statement);
     }
-    Ok(statement)
+    connection
+        .clear_cached_statements()
+        .await
+        .map_err(Error::driver)?;
+    (&mut *connection)
+        .prepare_with(sql, types)
+        .await
+        .map_err(Error::driver)
 }
 
 #[cfg(feature = "postgres")]
@@ -405,7 +493,7 @@ fn postgres_arguments(values: Vec<Value>) -> Result<(PgArguments, Vec<PgTypeInfo
 #[cfg(feature = "postgres")]
 pub(crate) async fn postgres(
     pool: &sqlx::Pool<sqlx::Postgres>,
-    sql: &'static str,
+    sql: sqlx::SqlStr,
     values: Vec<Value>,
     mode: Mode,
 ) -> Result<Output> {
@@ -414,15 +502,7 @@ pub(crate) async fn postgres(
         connection: pool.acquire().await.map_err(Error::driver)?,
         reusable:   false,
     };
-    let result = postgres_execute(
-        &mut lease.connection,
-        sqlx::SqlStr::from_static(sql),
-        args,
-        types,
-        mode,
-        false,
-    )
-    .await;
+    let result = postgres_execute(&mut lease.connection, sql, args, types, mode, false).await;
     lease.reusable = result.is_ok() || matches!(&result, Err(Error::BindCount { .. }));
     result
 }
@@ -523,7 +603,7 @@ pub(crate) fn rows(db: &crate::Database, sql: crate::Sql, values: Vec<Value>) ->
             Inner::Sqlite { pool, .. } => {
                 let mut lease = Lease { connection: pool.acquire().await.map_err(Error::driver)?, reusable: false };
                 {
-                    let mut rows = sqlite_rows(&mut lease.connection, sqlx::SqlStr::from_static(sql.sqlite), values);
+                    let mut rows = sqlite_rows(&mut lease.connection, sql_str(sql.sqlite), values);
                     while let Some(row) = futures_util::StreamExt::next(&mut rows).await { yield row?; }
                 }
                 lease.reusable = true;
@@ -532,7 +612,7 @@ pub(crate) fn rows(db: &crate::Database, sql: crate::Sql, values: Vec<Value>) ->
             Inner::Postgres(pool) => {
                 let mut lease = Lease { connection: pool.acquire().await.map_err(Error::driver)?, reusable: false };
                 {
-                    let mut rows = postgres_rows(&mut lease.connection, sqlx::SqlStr::from_static(sql.postgres), values, false);
+                    let mut rows = postgres_rows(&mut lease.connection, sql_str(sql.postgres), values, false);
                     while let Some(row) = futures_util::StreamExt::next(&mut rows).await { yield row?; }
                 }
                 lease.reusable = true;
@@ -587,26 +667,38 @@ async fn postgres_statement(
     in_transaction: bool,
 ) -> Result<PgStatement> {
     let actual = types.len();
-    if in_transaction {
-        sqlx::raw_sql("SAVEPOINT sqly_prepare")
-            .execute(&mut *connection)
-            .await
-            .map_err(Error::driver)?;
+    let known = known_parameter_count(sql.as_str());
+    let expected = if let Some(expected) = known {
+        expected
+    } else {
+        let expected = postgres_check(connection, &sql, types, in_transaction).await?;
+        parameter_counts().insert(sql.as_str().into(), expected);
+        expected
+    };
+    if expected != actual {
+        return Err(Error::BindCount {
+            expected: Some(expected),
+            actual,
+        });
     }
-    let prepared = postgres_prepare(connection, sql, types, actual, in_transaction).await;
-    if in_transaction {
-        if matches!(&prepared, Err(Error::BindCount { .. })) {
-            sqlx::raw_sql("ROLLBACK TO SAVEPOINT sqly_prepare")
-                .execute(&mut *connection)
-                .await
-                .map_err(Error::driver)?;
+    postgres_prepare(connection, sql, types).await
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parameter_count_memory_forgets_the_least_recently_used_text() {
+        for index in 0..PARAMETER_COUNT_LIMIT {
+            parameter_counts().insert(format!("SELECT {index}").into(), 0);
         }
-        if prepared.is_ok() || matches!(&prepared, Err(Error::BindCount { .. })) {
-            sqlx::raw_sql("RELEASE SAVEPOINT sqly_prepare")
-                .execute(&mut *connection)
-                .await
-                .map_err(Error::driver)?;
-        }
+        assert_eq!(known_parameter_count("SELECT 0"), Some(0));
+        parameter_counts().insert("SELECT newest".into(), 0);
+        let counts = parameter_counts();
+        assert_eq!(counts.len(), PARAMETER_COUNT_LIMIT);
+        assert!(counts.contains_key("SELECT 0"));
+        assert!(counts.contains_key("SELECT newest"));
+        assert!(!counts.contains_key("SELECT 1"));
     }
-    prepared
 }

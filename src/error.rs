@@ -55,6 +55,9 @@ pub enum Error {
         expected: Option<usize>,
         actual:   usize,
     },
+    /// A query that uses `push_bind` also used `bind` or contains a
+    /// hand-written `$N` placeholder.
+    MixedPlaceholders,
     Encode {
         parameter: Option<usize>,
         source:    Cause,
@@ -242,6 +245,9 @@ impl fmt::Display for Error {
                 write!(f, "parameter encoding failed at {parameter:?}")
             }
             Self::Decode { kind, .. } => write!(f, "row decoding failed: {kind:?}"),
+            Self::MixedPlaceholders => {
+                f.write_str("a query that uses push_bind must bind every value with push_bind")
+            }
             Self::RowNotFound => f.write_str("query returned no rows"),
             Self::InvalidLock { reason } => write!(f, "invalid lock selector: {reason}"),
             Self::LockNotFound => f.write_str("required lock row was not found"),

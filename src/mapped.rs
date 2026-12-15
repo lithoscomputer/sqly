@@ -1,7 +1,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use crate::{Encode, Error, Query, Result, Row, RowStream};
+use crate::{Encode, Error, Query, Result, Row, RowStream, Sql};
 
 /// A query whose rows are converted by a caller-provided fallible closure.
 /// Mapping runs outside ambient scope guards. Buffered mapping failures do not
@@ -46,6 +46,20 @@ impl<'a, T, F: FnMut(&Row) -> Result<T>> MappedQuery<'a, T, F> {
     pub fn bind(self, value: impl Encode) -> Self {
         Self {
             query: self.query.bind(value),
+            ..self
+        }
+    }
+    /// Append a static fragment. See `Query::push`.
+    pub fn push(self, sql: impl Into<Sql>) -> Self {
+        Self {
+            query: self.query.push(sql),
+            ..self
+        }
+    }
+    /// Append the next placeholder and bind `value`. See `Query::push_bind`.
+    pub fn push_bind(self, value: impl Encode) -> Self {
+        Self {
+            query: self.query.push_bind(value),
             ..self
         }
     }
