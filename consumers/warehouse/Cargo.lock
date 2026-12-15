@@ -1086,6 +1086,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "hashlink",
+ "log",
  "percent-encoding",
  "sha2 0.10.9",
  "sqlx",

@@ -23,6 +23,7 @@ async-stream = "0.3"
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 hashlink = { version = "0.11", optional = true }
+log = { version = "0.4", default-features = false }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring"] }
 tokio = { version = "1", default-features = false, features = ["sync"] }
 url = "2"
@@ -34,6 +35,7 @@ sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [lints.rust]
 unsafe_code = "deny"

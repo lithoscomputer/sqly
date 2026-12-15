@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+use log::LevelFilter;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 use sqlx::ConnectOptions as _;
 #[cfg(feature = "sqlite")]
 use sqlx::Connection as _;
@@ -75,14 +77,16 @@ impl Keeper {
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct DatabaseBuilder {
-    max_connections: Option<u32>,
-    acquire_timeout: Duration,
+    max_connections:          Option<u32>,
+    acquire_timeout:          Duration,
+    slow_statement_threshold: Option<Duration>,
 }
 impl Default for DatabaseBuilder {
     fn default() -> Self {
         Self {
-            max_connections: None,
-            acquire_timeout: Duration::from_secs(30),
+            max_connections:          None,
+            acquire_timeout:          Duration::from_secs(30),
+            slow_statement_threshold: None,
         }
     }
 }
@@ -93,6 +97,15 @@ impl DatabaseBuilder {
     }
     pub fn acquire_timeout(mut self, timeout: Duration) -> Self {
         self.acquire_timeout = timeout;
+        self
+    }
+    /// Warn about statements that take at least `threshold` to execute.
+    ///
+    /// SQLx emits the warning on the `sqlx::query` target with the message
+    /// "slow statement: execution time exceeded alert threshold". It includes
+    /// the statement text but never bound values. Off by default.
+    pub fn log_slow_statements(mut self, threshold: Duration) -> Self {
+        self.slow_statement_threshold = Some(threshold);
         self
     }
     pub async fn connect<O>(self, options: O) -> Result<Database>
@@ -137,6 +150,9 @@ impl DatabaseBuilder {
                         .disable_statement_logging();
                     if options.wal {
                         driver = driver.journal_mode(SqliteJournalMode::Wal);
+                    }
+                    if let Some(threshold) = self.slow_statement_threshold {
+                        driver = driver.log_slow_statements(LevelFilter::Warn, threshold);
                     }
                     let keeper = if options.memory {
                         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -226,6 +242,9 @@ impl DatabaseBuilder {
                         .disable_statement_logging();
                     if options.host.starts_with('/') {
                         driver = driver.socket(&options.host);
+                    }
+                    if let Some(threshold) = self.slow_statement_threshold {
+                        driver = driver.log_slow_statements(LevelFilter::Warn, threshold);
                     }
                     if let Some(path) = options.root_cert {
                         driver = driver.ssl_root_cert(path);
