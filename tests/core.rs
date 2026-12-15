@@ -383,11 +383,10 @@ mod behavior {
                 .execute()
                 .await?;
         }
-        // The fixed `$1` is bound first, so assembled placeholders start at `$2`.
         let list = |statuses: &[&str], title: Option<&str>, descending: bool| {
             let mut query = db
-                .query("SELECT id FROM sqly_core_runs WHERE id > $1")
-                .bind(0_i64);
+                .query("SELECT id FROM sqly_core_runs WHERE id > ")
+                .push_bind(0_i64);
             if !statuses.is_empty() {
                 query = query.push(" AND status IN (");
                 for (index, status) in statuses.iter().enumerate() {
@@ -430,6 +429,36 @@ mod behavior {
         for _ in 0..2 {
             assert_eq!(list(&["failed"], Some("a"), false).fetch_all().await?, [2]);
         }
+        // sqly cannot tell which numbers hand-written placeholders use, so an
+        // assembled query binds every value with push_bind.
+        let forgotten = db
+            .query("SELECT id FROM sqly_core_runs WHERE status = $1 AND title = $2")
+            .bind("running")
+            .push(" AND id > ")
+            .push_bind(0_i64);
+        let unbound = db
+            .query("SELECT id FROM sqly_core_runs WHERE status = $1")
+            .push(" AND id > ")
+            .push_bind(0_i64);
+        let bound_first = db
+            .query("SELECT id FROM sqly_core_runs")
+            .bind(1_i64)
+            .push(" WHERE id > ")
+            .push_bind(0_i64);
+        let bound_later = db
+            .query("SELECT id FROM sqly_core_runs WHERE id > ")
+            .push_bind(0_i64)
+            .bind("running");
+        let pushed_later = db
+            .query("SELECT id FROM sqly_core_runs WHERE id > ")
+            .push_bind(0_i64)
+            .push(" AND status = $2");
+        for query in [forgotten, unbound, bound_first, bound_later, pushed_later] {
+            assert!(matches!(
+                query.fetch_all().await,
+                Err(Error::MixedPlaceholders)
+            ));
+        }
         let row = db
             .query("SELECT ")
             .push(Sql::dialects("1", "TRUE"))
@@ -456,6 +485,16 @@ mod behavior {
             .try_collect()
             .await?;
         assert_eq!(done, [1]);
+        assert!(matches!(
+            tx.query("SELECT id FROM sqly_core_runs WHERE id = $1")
+                .push(" OR id = ")
+                .push_bind(2_i64)
+                .fetch_all()
+                .await,
+            Err(Error::MixedPlaceholders)
+        ));
+        // The rejection happens before I/O, so the transaction stays usable.
+        tx.query("SELECT 1").execute().await?;
         tx.rollback().await?;
         #[cfg(feature = "ambient")]
         assert_eq!(

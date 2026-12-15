@@ -43,6 +43,25 @@ impl Sql {
         #[cfg(any(feature = "postgres", feature = "migrate"))]
         self.postgres.to_mut().push_str(&other.postgres);
     }
+    /// Whether either dialect contains `$` followed by a digit. This also
+    /// matches such text inside literals and comments.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    pub(crate) fn has_placeholder(&self) -> bool {
+        let found = |text: &str| {
+            text.as_bytes()
+                .windows(2)
+                .any(|w| w[0] == b'$' && w[1].is_ascii_digit())
+        };
+        #[cfg(any(feature = "sqlite", feature = "migrate"))]
+        if found(&self.sqlite) {
+            return true;
+        }
+        #[cfg(any(feature = "postgres", feature = "migrate"))]
+        if found(&self.postgres) {
+            return true;
+        }
+        false
+    }
     /// Append `$number` to each dialect.
     #[cfg(any(feature = "sqlite", feature = "postgres"))]
     pub(crate) fn push_placeholder(&mut self, number: usize) {
