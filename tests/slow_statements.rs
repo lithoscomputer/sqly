@@ -13,19 +13,21 @@ use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::set_global_default;
 use tracing::{Event, Level, Metadata, Subscriber};
 
-/// A warning SQLx emitted on the `sqlx::query` target.
-struct Warning {
+/// An event SQLx emitted on the `sqlx::query` target, at any level.
+struct Logged {
+    level:   Level,
     message: String,
     summary: String,
+    fields:  String,
 }
 
-static WARNINGS: Mutex<Vec<Warning>> = Mutex::new(Vec::new());
+static LOGGED: Mutex<Vec<Logged>> = Mutex::new(Vec::new());
 
-/// Records warnings globally, because SQLite's driver logs from its own thread.
+/// Records events globally, because SQLite's driver logs from its own thread.
 struct Recorder;
 impl Subscriber for Recorder {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.target() == "sqlx::query" && *metadata.level() == Level::WARN
+        metadata.target() == "sqlx::query"
     }
     fn new_span(&self, _: &Attributes<'_>) -> Id {
         Id::from_u64(1)
@@ -33,36 +35,35 @@ impl Subscriber for Recorder {
     fn record(&self, _: &Id, _: &Record<'_>) {}
     fn record_follows_from(&self, _: &Id, _: &Id) {}
     fn event(&self, event: &Event<'_>) {
-        let mut warning = Warning {
+        let mut logged = Logged {
+            level:   *event.metadata().level(),
             message: String::new(),
             summary: String::new(),
+            fields:  String::new(),
         };
-        event.record(&mut warning);
-        WARNINGS.lock().expect("recorder").push(warning);
+        event.record(&mut logged);
+        LOGGED.lock().expect("recorder").push(logged);
     }
     fn enter(&self, _: &Id) {}
     fn exit(&self, _: &Id) {}
 }
-impl Visit for Warning {
+impl Visit for Logged {
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "summary" {
             value.clone_into(&mut self.summary);
         }
+        self.fields.push_str(value);
     }
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        let value = format!("{value:?}");
         if field.name() == "message" {
-            self.message = format!("{value:?}");
+            self.message.clone_from(&value);
         }
+        self.fields.push_str(&value);
     }
 }
 
-fn warned(summary: &str) -> bool {
-    WARNINGS
-        .lock()
-        .expect("recorder")
-        .iter()
-        .any(|w| w.summary == summary && w.message.starts_with("slow statement"))
-}
+const SENTINEL: &str = "sqly-bound-value";
 
 async fn contract<F>(backend: &str, connect: impl Fn(DatabaseBuilder) -> F) -> Result<()>
 where
@@ -87,12 +88,25 @@ where
         ),
         (Database::builder(), "unset", false),
     ];
-    for (builder, case, expected) in cases {
-        let sql: &'static str = format!("SELECT 1 AS sqly_{backend}_{case}").leak();
+    for (builder, case, slow) in cases {
+        let sql: &'static str = format!("SELECT $1 AS sqly_{backend}_{case}").leak();
         let db = connect(builder).await?;
-        db.query(sql).fetch_one().await?;
+        db.query(sql).bind(SENTINEL).fetch_one().await?;
         db.close().await;
-        assert_eq!(warned(sql), expected, "{backend} {case}");
+        let logged = LOGGED.lock().expect("recorder");
+        let events: Vec<_> = logged.iter().filter(|e| e.summary == sql).collect();
+        // Only the opted-in slow warning is logged, never a regular statement event.
+        assert_eq!(!events.is_empty(), slow, "{backend} {case}");
+        assert!(
+            events
+                .iter()
+                .all(|e| e.level == Level::WARN && e.message.starts_with("slow statement")),
+            "{backend} {case}"
+        );
+        assert!(
+            logged.iter().all(|e| !e.fields.contains(SENTINEL)),
+            "{backend} {case} logged a bound value"
+        );
     }
     Ok(())
 }
