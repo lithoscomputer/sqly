@@ -10,7 +10,9 @@ use std::sync::Arc;
 use sqlx::SqlSafeStr as _;
 /// Static SQL using numbered `$1` through `$N` parameters.
 /// Every number must occur; repeated and reordered references are supported.
-/// Only `Query::push` extends it at run time, and only with static fragments.
+/// Callers build it only from static text. A query extends its own copy at run
+/// time with `push`, which appends static fragments, and `push_bind`, which
+/// appends generated `$N` placeholders.
 #[derive(Clone)]
 pub struct Sql {
     #[cfg(any(feature = "sqlite", feature = "migrate"))]
