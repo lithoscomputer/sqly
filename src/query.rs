@@ -135,7 +135,10 @@ impl<'a, T> Query<'a, T> {
     /// let query = db.query("SELECT id FROM runs WHERE title = ").push(format!("'{title}'"));
     /// # }
     /// ```
-    #[cfg_attr(not(any(feature = "sqlite", feature = "postgres")), allow(unused_mut))]
+    #[cfg_attr(
+        not(any(feature = "sqlite", feature = "postgres")),
+        expect(unused_mut, reason = "builds without a backend store no SQL text")
+    )]
     pub fn push(mut self, sql: impl Into<Sql>) -> Self {
         let sql = sql.into();
         #[cfg(any(feature = "sqlite", feature = "postgres"))]
