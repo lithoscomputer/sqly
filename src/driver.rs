@@ -1,11 +1,11 @@
-#[cfg(feature = "postgres")]
-use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(feature = "sqlite")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "postgres")]
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+#[cfg(feature = "postgres")]
+use hashlink::LruCache;
 use sqlx::pool::PoolConnection;
 #[cfg(feature = "postgres")]
 use sqlx::postgres::{PgArguments, PgStatement, PgTypeInfo};
@@ -19,6 +19,7 @@ use crate::database::Inner;
 use crate::error::Cause;
 use crate::query::{Mode, Output};
 use crate::row::Inner as RowInner;
+use crate::sql::sql_str;
 use crate::stream::Cursor;
 #[cfg(all(feature = "sqlite", feature = "time"))]
 use crate::value::private::timestamp;
@@ -137,7 +138,7 @@ fn sqlite_arguments(values: Vec<Value>) -> Result<(SqliteArguments, Vec<SqliteTy
 #[cfg(feature = "sqlite")]
 pub(crate) async fn sqlite(
     pool: &sqlx::Pool<sqlx::Sqlite>,
-    sql: &'static str,
+    sql: sqlx::SqlStr,
     values: Vec<Value>,
     mode: Mode,
 ) -> Result<Output> {
@@ -146,14 +147,7 @@ pub(crate) async fn sqlite(
         connection: pool.acquire().await.map_err(Error::driver)?,
         reusable:   false,
     };
-    let result = sqlite_execute(
-        &mut lease.connection,
-        sqlx::SqlStr::from_static(sql),
-        args,
-        types,
-        mode,
-    )
-    .await;
+    let result = sqlite_execute(&mut lease.connection, sql, args, types, mode).await;
     lease.reusable = result.is_ok() || matches!(&result, Err(Error::BindCount { .. }));
     result
 }
@@ -243,16 +237,27 @@ async fn sqlite_execute(
 
 /// Parameter counts established per SQL text. Under the consecutive `$1`
 /// through `$N` contract the count depends on the text alone, so one check
-/// serves every connection and binding type.
+/// serves every connection and binding type. Assembled SQL can vary at run
+/// time, so the least recently used text is forgotten beyond the limit.
 #[cfg(feature = "postgres")]
-static PARAMETER_COUNTS: LazyLock<Mutex<HashMap<Box<str>, usize>>> = LazyLock::new(Mutex::default);
+static PARAMETER_COUNTS: LazyLock<Mutex<LruCache<Box<str>, usize>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(PARAMETER_COUNT_LIMIT)));
 
 #[cfg(feature = "postgres")]
-fn parameter_counts() -> MutexGuard<'static, HashMap<Box<str>, usize>> {
+const PARAMETER_COUNT_LIMIT: usize = 4096;
+
+#[cfg(feature = "postgres")]
+fn parameter_counts() -> MutexGuard<'static, LruCache<Box<str>, usize>> {
     // Each update is a single insert, so a poisoned map is still consistent.
     PARAMETER_COUNTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Look up a remembered count and mark the text as recently used.
+#[cfg(feature = "postgres")]
+fn known_parameter_count(sql: &str) -> Option<usize> {
+    parameter_counts().get(sql).copied()
 }
 
 /// Count the parameters `sql` references. Probes can fail by design, so inside
@@ -488,7 +493,7 @@ fn postgres_arguments(values: Vec<Value>) -> Result<(PgArguments, Vec<PgTypeInfo
 #[cfg(feature = "postgres")]
 pub(crate) async fn postgres(
     pool: &sqlx::Pool<sqlx::Postgres>,
-    sql: &'static str,
+    sql: sqlx::SqlStr,
     values: Vec<Value>,
     mode: Mode,
 ) -> Result<Output> {
@@ -497,15 +502,7 @@ pub(crate) async fn postgres(
         connection: pool.acquire().await.map_err(Error::driver)?,
         reusable:   false,
     };
-    let result = postgres_execute(
-        &mut lease.connection,
-        sqlx::SqlStr::from_static(sql),
-        args,
-        types,
-        mode,
-        false,
-    )
-    .await;
+    let result = postgres_execute(&mut lease.connection, sql, args, types, mode, false).await;
     lease.reusable = result.is_ok() || matches!(&result, Err(Error::BindCount { .. }));
     result
 }
@@ -606,7 +603,7 @@ pub(crate) fn rows(db: &crate::Database, sql: crate::Sql, values: Vec<Value>) ->
             Inner::Sqlite { pool, .. } => {
                 let mut lease = Lease { connection: pool.acquire().await.map_err(Error::driver)?, reusable: false };
                 {
-                    let mut rows = sqlite_rows(&mut lease.connection, sqlx::SqlStr::from_static(sql.sqlite), values);
+                    let mut rows = sqlite_rows(&mut lease.connection, sql_str(sql.sqlite), values);
                     while let Some(row) = futures_util::StreamExt::next(&mut rows).await { yield row?; }
                 }
                 lease.reusable = true;
@@ -615,7 +612,7 @@ pub(crate) fn rows(db: &crate::Database, sql: crate::Sql, values: Vec<Value>) ->
             Inner::Postgres(pool) => {
                 let mut lease = Lease { connection: pool.acquire().await.map_err(Error::driver)?, reusable: false };
                 {
-                    let mut rows = postgres_rows(&mut lease.connection, sqlx::SqlStr::from_static(sql.postgres), values, false);
+                    let mut rows = postgres_rows(&mut lease.connection, sql_str(sql.postgres), values, false);
                     while let Some(row) = futures_util::StreamExt::next(&mut rows).await { yield row?; }
                 }
                 lease.reusable = true;
@@ -670,7 +667,7 @@ async fn postgres_statement(
     in_transaction: bool,
 ) -> Result<PgStatement> {
     let actual = types.len();
-    let known = parameter_counts().get(sql.as_str()).copied();
+    let known = known_parameter_count(sql.as_str());
     let expected = if let Some(expected) = known {
         expected
     } else {
@@ -685,4 +682,23 @@ async fn postgres_statement(
         });
     }
     postgres_prepare(connection, sql, types).await
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parameter_count_memory_forgets_the_least_recently_used_text() {
+        for index in 0..PARAMETER_COUNT_LIMIT {
+            parameter_counts().insert(format!("SELECT {index}").into(), 0);
+        }
+        assert_eq!(known_parameter_count("SELECT 0"), Some(0));
+        parameter_counts().insert("SELECT newest".into(), 0);
+        let counts = parameter_counts();
+        assert_eq!(counts.len(), PARAMETER_COUNT_LIMIT);
+        assert!(counts.contains_key("SELECT 0"));
+        assert!(counts.contains_key("SELECT newest"));
+        assert!(!counts.contains_key("SELECT 1"));
+    }
 }

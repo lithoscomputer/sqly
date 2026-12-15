@@ -111,6 +111,14 @@ impl<T> ReadQuery<'_, T> {
     pub fn bind(self, value: impl Encode) -> Self {
         Self(self.0.bind(value))
     }
+    /// Append a static fragment. See `Query::push`.
+    pub fn push(self, sql: impl Into<Sql>) -> Self {
+        Self(self.0.push(sql))
+    }
+    /// Append the next placeholder and bind `value`. See `Query::push_bind`.
+    pub fn push_bind(self, value: impl Encode) -> Self {
+        Self(self.0.push_bind(value))
+    }
 }
 impl<'a, T: FromRow> ReadQuery<'a, T> {
     /// Stream rows on first poll. Early drop can make the scope rollback-only;
