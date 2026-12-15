@@ -27,15 +27,13 @@ Part of [Lithos](#part-of-lithos), a family of Rust building blocks for AI tools
 
 ## Why does this exist?
 
-sqly provides shared query, value, and transaction types for applications that support both SQLite and PostgreSQL. It uses SQLx internally and keeps driver types out of its public API.
-
-TODO(human): What application need led to sqly, and why did using SQLx directly not fit?
+sqly lets you write your persistence layer once and run it on SQLite or PostgreSQL. One `Database` type picks the backend from its connection settings, so you can use SQLite in development and PostgreSQL in production, or let users choose, without changing your stores. Queries, values, transactions, row locks, and migrations behave the same on both.
 
 ## Who is it for?
 
 **Use it if** you are building a Tokio application that needs SQLite, PostgreSQL, or both, and you want to own the SQL and transaction boundaries.
 
-**Look elsewhere if** you need compile-time SQL checking or MySQL support; [SQLx](https://github.com/transact-rs/sqlx) provides those capabilities.
+**Look elsewhere if** you need compile-time checked queries or MySQL; [SQLx](https://github.com/transact-rs/sqlx) offers both.
 
 ## What does it do?
 
@@ -46,13 +44,13 @@ TODO(human): What application need led to sqly, and why did using SQLx directly 
 - Share a write transaction across store methods with optional task-local scopes.
 - Apply namespaced migrations and adopt an existing migration ledger.
 
-**Out of scope:** sqly does not write SQL for you or retry writes automatically; it only appends placeholders for values you bind with `push_bind`. Your application supplies the Tokio runtime, schema, SQL, and transaction policy.
+**Out of scope:** sqly does not write SQL for you, beyond the placeholders `push_bind` appends, or retry writes. Your application supplies the Tokio runtime, schema, SQL, and transaction policy.
 
 No features are enabled by default. Enable at least one database driver to connect.
 
 | Feature | Default | Enables |
 |---|---|---|
-| `sqlite` | No | SQLite connections through a bundled SQLite, without extension loading |
+| `sqlite` | No | SQLite connections, with SQLite bundled |
 | `postgres` | No | PostgreSQL connections |
 | `uuid` | No | UUID values |
 | `time` | No | Timestamp values from the `time` crate |
@@ -111,7 +109,7 @@ Generate the API reference from your application with `cargo doc -p sqly --no-de
 - **Maturity:** Under development, version 0.1.0; publication is disabled. The [release checklist](https://github.com/lithoscomputer/sqly/blob/main/DEVELOPING.md#continuous-integration-and-releases) tracks remaining acceptance work.
 - **MSRV:** Rust 1.94, edition 2024.
 - **CI platforms:** Linux x86_64 and arm64, and macOS arm64. Linux tests both databases; macOS runs SQLite tests and compiles both drivers.
-- **Stored formats:** [Value encodings](https://github.com/lithoscomputer/sqly/blob/main/docs/usage.md#querying) and the [migration ledger and checksums](https://github.com/lithoscomputer/sqly/blob/main/docs/usage.md#migrations) matter beyond Rust types.
+- **Stored formats:** [Value encodings](https://github.com/lithoscomputer/sqly/blob/main/docs/usage.md#querying) and the [migration ledger and checksums](https://github.com/lithoscomputer/sqly/blob/main/docs/usage.md#migrations) persist in your database, so changing them affects existing data.
 - **Change history:** No changelog yet; see [commits](https://github.com/lithoscomputer/sqly/commits/main/).
 
 ## Part of Lithos
