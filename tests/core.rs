@@ -501,6 +501,9 @@ mod behavior {
             db.scoped()
                 .read("SELECT title FROM sqly_core_runs WHERE id = ")
                 .push_bind(2_i64)
+                .push(Sql::dialects(" AND 1", " AND TRUE"))
+                .push(" AND status = ")
+                .push_bind("failed")
                 .try_map(|row| row.try_get::<String>("title"))
                 .fetch_one()
                 .await?,
