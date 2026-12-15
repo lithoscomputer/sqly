@@ -41,9 +41,9 @@ impl Migration {
         hash.update(b"\0");
         hash.update(&description);
         hash.update(b"\0");
-        hash.update(sql.sqlite);
+        hash.update(sql.sqlite.as_bytes());
         hash.update(b"\0");
-        hash.update(sql.postgres);
+        hash.update(sql.postgres.as_bytes());
         Self {
             version,
             description,
@@ -239,7 +239,7 @@ impl<'a> Migrator<'a> {
             .skip(rows.len())
             .take_while(|m| m.version <= self.target)
         {
-            tx.batch(migration.sql).await?;
+            tx.batch(migration.sql.clone()).await?;
             tx.query("INSERT INTO _sqly_migrations (namespace, version, description, checksum, applied_at) VALUES ($1, $2, $3, $4, CAST(CURRENT_TIMESTAMP AS TEXT))")
                 .bind(self.namespace.as_str()).bind(migration.version).bind(migration.description.as_str()).bind(migration.checksum.as_str()).execute().await?;
         }

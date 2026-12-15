@@ -364,6 +364,104 @@ mod behavior {
         Ok(())
     }
 
+    async fn assembled(db: Database) -> Result<()> {
+        use futures_util::TryStreamExt as _;
+        db.query("DROP TABLE IF EXISTS sqly_core_runs")
+            .execute()
+            .await?;
+        db.query("CREATE TABLE sqly_core_runs (id BIGINT PRIMARY KEY, status TEXT NOT NULL, title TEXT NOT NULL)").execute().await?;
+        let hostile = "x'); DROP TABLE sqly_core_runs; --";
+        for (id, status, title) in [
+            (1_i64, "running", "b"),
+            (2, "failed", "a"),
+            (3, "running", hostile),
+        ] {
+            db.query("INSERT INTO sqly_core_runs (id, status, title) VALUES ($1, $2, $3)")
+                .bind(id)
+                .bind(status)
+                .bind(title)
+                .execute()
+                .await?;
+        }
+        // The fixed `$1` is bound first, so assembled placeholders start at `$2`.
+        let list = |statuses: &[&str], title: Option<&str>, descending: bool| {
+            let mut query = db
+                .query("SELECT id FROM sqly_core_runs WHERE id > $1")
+                .bind(0_i64);
+            if !statuses.is_empty() {
+                query = query.push(" AND status IN (");
+                for (index, status) in statuses.iter().enumerate() {
+                    if index > 0 {
+                        query = query.push(", ");
+                    }
+                    query = query.push_bind(*status);
+                }
+                query = query.push(")");
+            }
+            if let Some(title) = title {
+                query = query.push(" AND title = ").push_bind(title);
+            }
+            query
+                .push(if descending {
+                    " ORDER BY id DESC"
+                } else {
+                    " ORDER BY id"
+                })
+                .try_map(|row| row.try_get::<i64>("id"))
+        };
+        assert_eq!(list(&[], None, false).fetch_all().await?, [1, 2, 3]);
+        assert_eq!(list(&["running"], None, true).fetch_all().await?, [3, 1]);
+        assert_eq!(
+            list(&["failed", "running"], None, false)
+                .fetch_all()
+                .await?,
+            [1, 2, 3]
+        );
+        assert_eq!(list(&[], Some(hostile), false).fetch_all().await?, [3]);
+        for _ in 0..2 {
+            assert_eq!(list(&["failed"], Some("a"), false).fetch_all().await?, [2]);
+        }
+        let row = db
+            .query("SELECT ")
+            .push(Sql::dialects("1", "TRUE"))
+            .push(" AS enabled, ")
+            .push_bind(5_i64)
+            .push(" AS value")
+            .fetch_one()
+            .await?;
+        assert!(row.try_get::<bool>("enabled")?);
+        assert_eq!(row.try_get::<i64>("value")?, 5);
+
+        let mut tx = db.begin_write().await?;
+        tx.query("UPDATE sqly_core_runs SET status = ")
+            .push_bind("done")
+            .push(" WHERE id = ")
+            .push_bind(1_i64)
+            .execute()
+            .await?;
+        let done: Vec<i64> = tx
+            .query("SELECT id FROM sqly_core_runs WHERE status = ")
+            .push_bind("done")
+            .try_map(|row| row.try_get::<i64>("id"))
+            .fetch()
+            .try_collect()
+            .await?;
+        assert_eq!(done, [1]);
+        tx.rollback().await?;
+        #[cfg(feature = "ambient")]
+        assert_eq!(
+            db.scoped()
+                .read("SELECT title FROM sqly_core_runs WHERE id = ")
+                .push_bind(2_i64)
+                .try_map(|row| row.try_get::<String>("title"))
+                .fetch_one()
+                .await?,
+            "a"
+        );
+        db.close().await;
+        Ok(())
+    }
+
     async fn integrations(db: Database) -> Result<()> {
         #[cfg(feature = "uuid")]
         {
@@ -432,6 +530,10 @@ mod behavior {
                 #[tokio::test]
                 async fn parameter_contract() -> Result<()> {
                     bindings(connect().await?).await
+                }
+                #[tokio::test]
+                async fn assembled_sql() -> Result<()> {
+                    assembled(connect().await?).await
                 }
                 #[tokio::test]
                 async fn row_and_encoding_errors() -> Result<()> {

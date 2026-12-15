@@ -19,6 +19,7 @@ use crate::database::Inner;
 use crate::error::Cause;
 use crate::query::{Mode, Output};
 use crate::row::Inner as RowInner;
+use crate::sql::sql_str;
 use crate::stream::Cursor;
 #[cfg(all(feature = "sqlite", feature = "time"))]
 use crate::value::private::timestamp;
@@ -137,7 +138,7 @@ fn sqlite_arguments(values: Vec<Value>) -> Result<(SqliteArguments, Vec<SqliteTy
 #[cfg(feature = "sqlite")]
 pub(crate) async fn sqlite(
     pool: &sqlx::Pool<sqlx::Sqlite>,
-    sql: &'static str,
+    sql: sqlx::SqlStr,
     values: Vec<Value>,
     mode: Mode,
 ) -> Result<Output> {
@@ -146,14 +147,7 @@ pub(crate) async fn sqlite(
         connection: pool.acquire().await.map_err(Error::driver)?,
         reusable:   false,
     };
-    let result = sqlite_execute(
-        &mut lease.connection,
-        sqlx::SqlStr::from_static(sql),
-        args,
-        types,
-        mode,
-    )
-    .await;
+    let result = sqlite_execute(&mut lease.connection, sql, args, types, mode).await;
     lease.reusable = result.is_ok() || matches!(&result, Err(Error::BindCount { .. }));
     result
 }
@@ -253,6 +247,19 @@ fn parameter_counts() -> MutexGuard<'static, HashMap<Box<str>, usize>> {
     PARAMETER_COUNTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Upper bound on remembered SQL texts. Assembled SQL can vary at run time;
+/// texts beyond the bound are checked again on each use instead.
+#[cfg(feature = "postgres")]
+const PARAMETER_COUNT_LIMIT: usize = 4096;
+
+#[cfg(feature = "postgres")]
+fn remember_parameter_count(sql: &str, count: usize) {
+    let mut counts = parameter_counts();
+    if counts.len() < PARAMETER_COUNT_LIMIT {
+        counts.insert(sql.into(), count);
+    }
 }
 
 /// Count the parameters `sql` references. Probes can fail by design, so inside
@@ -488,7 +495,7 @@ fn postgres_arguments(values: Vec<Value>) -> Result<(PgArguments, Vec<PgTypeInfo
 #[cfg(feature = "postgres")]
 pub(crate) async fn postgres(
     pool: &sqlx::Pool<sqlx::Postgres>,
-    sql: &'static str,
+    sql: sqlx::SqlStr,
     values: Vec<Value>,
     mode: Mode,
 ) -> Result<Output> {
@@ -497,15 +504,7 @@ pub(crate) async fn postgres(
         connection: pool.acquire().await.map_err(Error::driver)?,
         reusable:   false,
     };
-    let result = postgres_execute(
-        &mut lease.connection,
-        sqlx::SqlStr::from_static(sql),
-        args,
-        types,
-        mode,
-        false,
-    )
-    .await;
+    let result = postgres_execute(&mut lease.connection, sql, args, types, mode, false).await;
     lease.reusable = result.is_ok() || matches!(&result, Err(Error::BindCount { .. }));
     result
 }
@@ -606,7 +605,7 @@ pub(crate) fn rows(db: &crate::Database, sql: crate::Sql, values: Vec<Value>) ->
             Inner::Sqlite { pool, .. } => {
                 let mut lease = Lease { connection: pool.acquire().await.map_err(Error::driver)?, reusable: false };
                 {
-                    let mut rows = sqlite_rows(&mut lease.connection, sqlx::SqlStr::from_static(sql.sqlite), values);
+                    let mut rows = sqlite_rows(&mut lease.connection, sql_str(sql.sqlite), values);
                     while let Some(row) = futures_util::StreamExt::next(&mut rows).await { yield row?; }
                 }
                 lease.reusable = true;
@@ -615,7 +614,7 @@ pub(crate) fn rows(db: &crate::Database, sql: crate::Sql, values: Vec<Value>) ->
             Inner::Postgres(pool) => {
                 let mut lease = Lease { connection: pool.acquire().await.map_err(Error::driver)?, reusable: false };
                 {
-                    let mut rows = postgres_rows(&mut lease.connection, sqlx::SqlStr::from_static(sql.postgres), values, false);
+                    let mut rows = postgres_rows(&mut lease.connection, sql_str(sql.postgres), values, false);
                     while let Some(row) = futures_util::StreamExt::next(&mut rows).await { yield row?; }
                 }
                 lease.reusable = true;
@@ -675,7 +674,7 @@ async fn postgres_statement(
         expected
     } else {
         let expected = postgres_check(connection, &sql, types, in_transaction).await?;
-        parameter_counts().insert(sql.as_str().into(), expected);
+        remember_parameter_count(sql.as_str(), expected);
         expected
     };
     if expected != actual {
@@ -685,4 +684,19 @@ async fn postgres_statement(
         });
     }
     postgres_prepare(connection, sql, types).await
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parameter_count_memory_stops_growing_at_its_limit() {
+        for index in 0..=PARAMETER_COUNT_LIMIT {
+            remember_parameter_count(&format!("SELECT {index}"), 0);
+        }
+        let counts = parameter_counts();
+        assert_eq!(counts.len(), PARAMETER_COUNT_LIMIT);
+        assert!(!counts.contains_key(format!("SELECT {PARAMETER_COUNT_LIMIT}").as_str()));
+    }
 }
