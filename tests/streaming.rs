@@ -173,6 +173,10 @@ async fn ambient(db: Database) -> Result<()> {
                     .await,
                 Err(Error::ActiveStream)
             ));
+            assert!(matches!(
+                scoped.lock_name("sqly_ambient_stream").await,
+                Err(Error::ActiveStream)
+            ));
             let mut competitor = scoped.read("SELECT 1").fetch();
             assert!(matches!(
                 competitor.try_next().await,

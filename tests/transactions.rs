@@ -114,6 +114,9 @@ async fn contract(db: Database) -> Result<()> {
             .await,
         Err(Error::LockNotFound)
     ));
+    // A transaction can lock a name it already holds.
+    tx.lock_name("sqly_tx_contract").await?;
+    tx.lock_name("sqly_tx_contract").await?;
     tx.query("INSERT INTO sqly_tx_contract VALUES (4, 7)")
         .execute()
         .await?;
@@ -138,6 +141,10 @@ async fn contract(db: Database) -> Result<()> {
     );
     assert!(matches!(
         tx.query("SELECT 1").execute().await,
+        Err(Error::TransactionAborted)
+    ));
+    assert!(matches!(
+        tx.lock_name("sqly_tx_contract").await,
         Err(Error::TransactionAborted)
     ));
     assert!(matches!(tx.commit().await, Err(Error::TransactionAborted)));

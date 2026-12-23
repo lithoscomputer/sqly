@@ -302,6 +302,26 @@ impl ScopedDatabase {
             OperationOutput::Query(_) => unreachable!("lock operation result"),
         }
     }
+    /// Hold `name` in the active scope until it commits or rolls back. See
+    /// `Transaction::lock_name` for what this guarantees on each database.
+    /// Without a scope this returns `NoActiveWriteScope`.
+    pub async fn lock_name(&self, name: &str) -> Result<()> {
+        let scope = self.active()?.ok_or(Error::NoActiveWriteScope)?;
+        let slot = scope.transaction.clone();
+        let name = name.to_owned();
+        scope
+            .operate(Box::pin(async move {
+                let mut guard = slot.lock().await;
+                guard
+                    .as_mut()
+                    .ok_or(Error::TransactionAborted)?
+                    .lock_name(&name)
+                    .await?;
+                Ok(OperationOutput::Locked(true))
+            }))
+            .await?;
+        Ok(())
+    }
     pub(crate) fn rows(&self, sql: Sql, values: Vec<Value>, read: bool) -> Cursor<'_> {
         Box::pin(ScopedRows {
             db: self.clone(),

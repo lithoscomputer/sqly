@@ -1,8 +1,9 @@
 //! Async SQL for SQLite and PostgreSQL. Applications own the Tokio runtime.
 //!
 //! Enable `sqlite`, `postgres`, or both. Value integrations `uuid`, `time`, and
-//! `json` are optional. Explicit transactions and row locks are available.
-//! Enable `ambient` for task-local write scopes and `migrate` for migrations.
+//! `json` are optional. Explicit transactions, row locks, and named locks are
+//! available. Enable `ambient` for task-local write scopes and `migrate` for
+//! migrations.
 //! Query streams implement `futures_core::Stream` and start on first poll.
 //!
 //! ```no_run
