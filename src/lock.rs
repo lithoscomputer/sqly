@@ -8,7 +8,8 @@ use crate::{Encode, Error, Result};
 /// Equality selector for an existing primary or unique key.
 ///
 /// Applications acquire multiple locks in a consistent order and read dependent
-/// rows only after acquisition. Missing PostgreSQL rows are not locked.
+/// rows only after acquisition. Missing PostgreSQL rows are not locked; use
+/// `Transaction::lock_name` when the row may not exist yet.
 #[must_use]
 pub struct Lock {
     table: String,

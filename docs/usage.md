@@ -5,7 +5,7 @@ This guide covers query, transaction, migration, and connection behavior. Start 
 Examples use an in-memory SQLite database and the Tokio runtime configured in the README. The ambient-scope example also requires the `ambient` feature.
 
 - [Querying](#querying)
-- [Transactions and row locks](#transactions-and-row-locks)
+- [Transactions and locks](#transactions-and-locks)
 - [Ambient scopes](#ambient-scopes)
 - [Streaming](#streaming)
 - [Migrations](#migrations)
@@ -54,15 +54,44 @@ Parameter count checks require preparation I/O. PostgreSQL preparation includes 
 
 Non-finite floats, sub-microsecond timestamps, and instants outside UTC years 0001–9999 fail. `migrate` enables namespaced migrations and legacy-ledger adoption. `ambient` enables task-local write scopes.
 
-## Transactions and row locks
+## Transactions and locks
 
 For a complete write transaction, see the [transaction example](https://github.com/lithoscomputer/sqly#use-it-as-a-library).
 
 `begin_write` returns an owned transaction. Queries borrow it mutably, so simultaneous queries through one transaction do not compile. SQLite starts with `BEGIN IMMEDIATE`; PostgreSQL uses READ COMMITTED. Queries through `Database` still use the pool.
 
-Locks select an existing primary or unique key. Repeated `key` calls support composite keys. Missing rows return `false`; multiple matches return `NonUniqueLock`. Use `require_lock` on a transaction or ambient handle to require a row and return `LockNotFound` if absent. A handled missing-row error alone does not abort the transaction. Identifiers must be simple ASCII names of at most 63 bytes. Empty selectors, duplicate columns, and NULL keys fail before I/O. PostgreSQL uses a separate `SELECT ... FOR UPDATE`; SQLite checks existence while holding its writer reservation.
+A `Lock` selects an existing primary or unique key. Repeated `key` calls support composite keys. Missing rows return `false`; multiple matches return `NonUniqueLock`. Use `require_lock` on a transaction or ambient handle to require a row and return `LockNotFound` if absent. A handled missing-row error alone does not abort the transaction. Identifiers must be simple ASCII names of at most 63 bytes. Empty selectors, duplicate columns, and NULL keys fail before I/O. PostgreSQL uses a separate `SELECT ... FOR UPDATE`; SQLite checks existence while holding its writer reservation.
 
 Read dependent rows after acquiring the lock. Acquire multiple locks in a consistent order. Missing PostgreSQL rows are not locked.
+
+When there is no row to lock yet, lock a name you choose. Two transactions that number events with `MAX(seq) + 1` can otherwise read the same maximum on PostgreSQL, and one fails on the duplicate key:
+
+```rust
+use sqly::{Database, SqliteOptions};
+
+#[tokio::main]
+async fn main() -> sqly::Result<()> {
+    let db = Database::connect(SqliteOptions::in_memory()).await?;
+    db.query("CREATE TABLE events (run TEXT, seq BIGINT, PRIMARY KEY (run, seq))")
+        .execute().await?;
+    let mut tx = db.begin_write().await?;
+    tx.lock_name("events:run-1").await?;
+    let seq: i64 = tx
+        .query("SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM events WHERE run = $1")
+        .bind("run-1").fetch_one().await?.try_get("seq")?;
+    tx.query("INSERT INTO events VALUES ($1, $2)")
+        .bind("run-1").bind(seq).execute().await?;
+    tx.commit().await?;
+    assert_eq!(seq, 1);
+    db.close().await;
+    Ok(())
+}
+```
+
+`lock_name` waits until no other transaction holds the name, then holds it until commit or rollback. It is also available on the ambient handle inside a write scope. It excludes only transactions that lock the same name, so every writer of the protected data must lock it before reading that data.
+
+- On PostgreSQL it takes a transaction-scoped advisory lock, `pg_advisory_xact_lock(hashtextextended(name, 0))`. Two names can hash to the same 64-bit key; their transactions then wait for each other as if they had locked one name. Names share the database's advisory key space with any advisory locks your application takes itself. A deadlock between transactions that lock names in different orders returns `Contention`.
+- On SQLite it sends no statement. `begin_write` already reserves the only writer, so all write transactions exclude each other whatever names they lock. A database opened read-only reserves no writer, so locking a name there excludes nothing.
 
 `commit` and `rollback` consume the transaction. Dropping an unfinished transaction discards its connection; connection closure rolls back the work. A database error or cancelled operation makes the transaction rollback-only. Subsequent queries return `TransactionAborted`; committing that state rolls back and returns the same error.
 

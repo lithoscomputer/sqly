@@ -129,6 +129,64 @@ impl Transaction {
             _ => Err(Error::NonUniqueLock),
         }
     }
+    /// Wait until no other transaction holds `name`, then hold it until this
+    /// transaction commits or rolls back.
+    ///
+    /// Use this when there is no row to lock yet, such as before numbering the
+    /// first event of a stream. Read the data the name protects in a later
+    /// query. It excludes only transactions that lock the same name.
+    ///
+    /// PostgreSQL takes a transaction-scoped advisory lock on a 64-bit hash of
+    /// the name. Names that share a hash also wait for each other. Acquire
+    /// multiple names in a consistent order; a deadlock returns `Contention`.
+    /// SQLite sends no statement, because a write transaction already excludes
+    /// every other writer.
+    ///
+    /// ```no_run
+    /// # async fn append(db: &sqly::Database, stream: &str) -> sqly::Result<i64> {
+    /// let mut tx = db.begin_write().await?;
+    /// tx.lock_name(&format!("events:{stream}")).await?;
+    /// let seq: i64 = tx
+    ///     .query("SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM events WHERE stream = $1")
+    ///     .bind(stream)
+    ///     .fetch_one()
+    ///     .await?
+    ///     .try_get("seq")?;
+    /// tx.query("INSERT INTO events (stream, seq) VALUES ($1, $2)")
+    ///     .bind(stream)
+    ///     .bind(seq)
+    ///     .execute()
+    ///     .await?;
+    /// tx.commit().await?;
+    /// # Ok(seq) }
+    /// ```
+    pub async fn lock_name(&mut self, name: &str) -> Result<()> {
+        if self.aborted {
+            return Err(Error::TransactionAborted);
+        }
+        match &self.connection {
+            // BEGIN IMMEDIATE already reserved the only writer.
+            #[cfg(feature = "sqlite")]
+            Connection::Sqlite(_) => {
+                let _ = name;
+            }
+            // Processes on different sqly versions must agree on the key, so
+            // changing this expression breaks exclusion during a rolling
+            // deployment.
+            #[cfg(feature = "postgres")]
+            Connection::Postgres(_) => {
+                self.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                    .bind(name)
+                    .execute()
+                    .await?;
+            }
+            #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+            _ => {
+                let _ = name;
+            }
+        }
+        Ok(())
+    }
     /// Commit all changes. Transport failures return `CommitUnknown`.
     /// Cancellation during COMMIT can also leave the outcome unknown.
     /// A rollback-only transaction rolls back and returns `TransactionAborted`.
