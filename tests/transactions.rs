@@ -3,6 +3,7 @@
 use std::env;
 use std::time::Duration;
 
+use futures_util::TryStreamExt as _;
 #[cfg(feature = "sqlite")]
 use sqly::SqliteOptions;
 use sqly::{Database, Error, Lock, Result, Sql};
@@ -209,6 +210,26 @@ async fn deferred_commit(db: Database) -> Result<()> {
     .await
     .expect("failed commit releases connection")?;
     assert_eq!(row.try_get::<i64>("n")?, 0);
+
+    // Outside a transaction the statement commits itself, so each way to run it
+    // must report the refusal.
+    let insert = || db.query("INSERT INTO sqly_tx_deferred VALUES (1, 99) RETURNING id");
+    let refused = [
+        ("execute", insert().execute().await.err()),
+        ("fetch_one", insert().fetch_one().await.err()),
+        ("fetch_optional", insert().fetch_optional().await.err()),
+        ("fetch_all", insert().fetch_all().await.err()),
+        (
+            "fetch",
+            insert().fetch().try_collect::<Vec<_>>().await.err(),
+        ),
+    ];
+    for (method, error) in refused {
+        assert!(
+            matches!(error, Some(Error::Constraint { .. })),
+            "{method} gave {error:?}"
+        );
+    }
     db.close().await;
     Ok(())
 }

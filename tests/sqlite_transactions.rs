@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::{env, fs, process};
 
-use sqly::{Database, Lock, Result, SqliteOptions};
+use futures_util::TryStreamExt as _;
+use sqly::{Database, Error, Lock, Result, SqliteOptions};
 use tokio::time::timeout;
 
 struct TempDirectory(PathBuf);
@@ -91,5 +92,41 @@ async fn begin_immediate_serializes_writers_and_cancelled_begin_releases_its_con
     second.rollback().await?;
     db.close().await;
     other.close().await;
+    Ok(())
+}
+#[tokio::test]
+async fn a_write_that_a_reader_blocks_at_commit_is_an_error() -> Result<()> {
+    let directory = TempDirectory::new();
+    let options = SqliteOptions::new(directory.0.join("db.sqlite"))
+        .create_if_missing(true)
+        .busy_timeout(Duration::from_millis(20));
+    let db = Database::connect(options).await?;
+    db.query("CREATE TABLE items (id BIGINT PRIMARY KEY)")
+        .execute()
+        .await?;
+    // More rows than SQLx reads ahead, so that the read stays under way.
+    db.query("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 1000) INSERT INTO items SELECT x FROM n")
+        .execute()
+        .await?;
+    // Without WAL, a read under way keeps the write out of the file.
+    let mut reader = db.query("SELECT id FROM items").fetch();
+    assert!(reader.try_next().await?.is_some());
+    let insert = || db.query("INSERT INTO items VALUES (0) RETURNING id");
+    let refused = [
+        ("execute", insert().execute().await.err()),
+        ("fetch_one", insert().fetch_one().await.err()),
+        ("fetch_optional", insert().fetch_optional().await.err()),
+        ("fetch_all", insert().fetch_all().await.err()),
+    ];
+    for (method, error) in refused {
+        assert!(
+            matches!(error, Some(Error::Contention { .. })),
+            "{method} gave {error:?}"
+        );
+    }
+    drop(reader);
+    let row = db.query("SELECT count(*) AS n FROM items").fetch_one();
+    assert_eq!(row.await?.try_get::<i64>("n")?, 1000);
+    db.close().await;
     Ok(())
 }

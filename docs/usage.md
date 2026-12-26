@@ -40,7 +40,7 @@ async fn main() -> sqly::Result<()> {
 }
 ```
 
-`fetch_one` returns the first row or `RowNotFound`; `fetch_optional` returns the first row or `None`. Neither checks uniqueness. `try_map` is also available on `ScopedDatabase::read`; mapped queries have no `execute` method.
+`fetch_one` returns the first row or `RowNotFound`; `fetch_optional` returns the first row or `None`. Neither checks uniqueness. Both read the statement to its end, so a write that the database refuses at commit is an error; add `LIMIT 1` when many rows could match. `try_map` is also available on `ScopedDatabase::read`; mapped queries have no `execute` method.
 
 Mapping errors follow the same buffered and streaming cleanup rules as `FromRow` errors.
 

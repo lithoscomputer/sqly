@@ -209,14 +209,18 @@ async fn sqlite_execute(
                 .rows_affected();
         }
         Mode::Optional => {
-            if let Some(row) = query
-                .fetch_optional(&mut *connection)
+            // SQLite commits when the statement ends. SQLx's `fetch_optional` stops
+            // at the first row, which would hide a write refused at that point.
+            let mut rows = query.fetch(&mut *connection);
+            while let Some(row) = futures_util::TryStreamExt::try_next(&mut rows)
                 .await
                 .map_err(Error::driver)?
             {
-                output.rows.push(Row {
-                    inner: Arc::new(RowInner::Sqlite(row)),
-                });
+                if output.rows.is_empty() {
+                    output.rows.push(Row {
+                        inner: Arc::new(RowInner::Sqlite(row)),
+                    });
+                }
             }
         }
         Mode::All => {
