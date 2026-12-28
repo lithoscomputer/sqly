@@ -86,6 +86,10 @@ async fn contract(db: Database, other: Database) -> Result<()> {
             .await,
         Err(Error::NoActiveWriteScope)
     ));
+    assert!(matches!(
+        scoped.lock_name("sqly_ambient_items").await,
+        Err(Error::NoActiveWriteScope)
+    ));
     let built_outside = scoped.query("INSERT INTO sqly_ambient_items VALUES (3)");
     scoped
         .write(|| async {
@@ -299,4 +303,36 @@ async fn postgres_ambient_contract() -> Result<()> {
         Database::connect(url.as_str()).await?,
     )
     .await
+}
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_scope_holds_a_named_lock_until_it_ends() -> Result<()> {
+    let url = env::var("SQLY_TEST_POSTGRES_URL").expect("PostgreSQL fixture");
+    let db = Database::connect(url.as_str()).await?;
+    let scoped = db.scoped();
+    scoped
+        .write(|| async {
+            scoped.lock_name("sqly_ambient_name").await?;
+            let mut tx = db.begin_write().await?;
+            assert!(
+                timeout(
+                    Duration::from_millis(200),
+                    tx.lock_name("sqly_ambient_name")
+                )
+                .await
+                .is_err()
+            );
+            // Rolling back would wait for the blocked statement, and so for
+            // this scope.
+            drop(tx);
+            Ok::<_, Error>(())
+        })
+        .await?;
+    let mut tx = db.begin_write().await?;
+    timeout(Duration::from_secs(5), tx.lock_name("sqly_ambient_name"))
+        .await
+        .expect("scope released the name")?;
+    tx.rollback().await?;
+    db.close().await;
+    Ok(())
 }

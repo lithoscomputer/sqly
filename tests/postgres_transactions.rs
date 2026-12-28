@@ -2,18 +2,34 @@
 use std::error::Error as _;
 use std::io::{self, Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use std::{env, thread};
 
-use sqly::{Database, Error, Lock, Result};
-use tokio::sync::oneshot;
+use sqly::{Database, Error, Lock, Result, Transaction};
+use tokio::sync::{Barrier, oneshot};
 use tokio::task;
 use tokio::time::timeout;
 use url::Url;
 
 fn url() -> String {
     env::var("SQLY_TEST_POSTGRES_URL").expect("PostgreSQL fixture")
+}
+
+async fn backend_pid(tx: &mut Transaction) -> Result<i32> {
+    tx.query("SELECT pg_backend_pid() AS pid")
+        .fetch_one()
+        .await?
+        .try_get("pid")
+}
+async fn wait_until_blocked(db: &Database, pid: i32) -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = db.query("SELECT wait_event_type = 'Lock' AS blocked FROM pg_stat_activity WHERE pid = $1").bind(pid).fetch_one().await?.try_get::<Option<bool>>("blocked")?.unwrap_or(false);
+            if blocked { return Ok(()); }
+            task::yield_now().await;
+        }
+    }).await.expect("transaction waits on the lock")
 }
 
 #[tokio::test]
@@ -53,11 +69,7 @@ async fn dependent_read_sees_the_revision_committed_by_the_lock_holder() -> Resu
         1
     );
     let mut second = db.begin_write().await?;
-    let pid: i32 = second
-        .query("SELECT pg_backend_pid() AS pid")
-        .fetch_one()
-        .await?
-        .try_get("pid")?;
+    let pid = backend_pid(&mut second).await?;
     let waiter = task::spawn(async move {
         assert!(
             second
@@ -72,14 +84,7 @@ async fn dependent_read_sees_the_revision_committed_by_the_lock_holder() -> Resu
         second.commit().await?;
         Ok::<_, Error>(revision)
     });
-    timeout(Duration::from_secs(5), async {
-        loop {
-            let blocked: bool = db.query("SELECT wait_event_type = 'Lock' AS blocked FROM pg_stat_activity WHERE pid = $1").bind(pid).fetch_one().await?.try_get::<Option<bool>>("blocked")?.unwrap_or(false);
-            if blocked { break; }
-            task::yield_now().await;
-        }
-        Ok::<_, Error>(())
-    }).await.expect("second transaction waits on the row lock")?;
+    wait_until_blocked(&db, pid).await?;
     first.commit().await?;
     assert_eq!(
         timeout(Duration::from_secs(5), waiter)
@@ -88,6 +93,118 @@ async fn dependent_read_sees_the_revision_committed_by_the_lock_holder() -> Resu
             .expect("waiter")?,
         2
     );
+    db.close().await;
+    Ok(())
+}
+
+async fn append(tx: &mut Transaction, table: &'static str) -> Result<i64> {
+    let seq: i64 = tx
+        .query("SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM ")
+        .push(table)
+        .fetch_one()
+        .await?
+        .try_get("seq")?;
+    tx.query("INSERT INTO ")
+        .push(table)
+        .push(" VALUES (")
+        .push_bind(seq)
+        .push(")")
+        .execute()
+        .await?;
+    Ok(seq)
+}
+
+#[tokio::test]
+async fn concurrent_appends_under_one_name_take_distinct_numbers() -> Result<()> {
+    const WRITERS: usize = 8;
+    let db = Database::builder()
+        .max_connections(8)
+        .connect(url().as_str())
+        .await?;
+    db.query("DROP TABLE IF EXISTS sqly_tx_appends")
+        .execute()
+        .await?;
+    db.query("CREATE TABLE sqly_tx_appends (seq BIGINT PRIMARY KEY)")
+        .execute()
+        .await?;
+    let mut numbers = Vec::new();
+    for _ in 0..10 {
+        let barrier = Arc::new(Barrier::new(WRITERS));
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                let (db, barrier) = (db.clone(), barrier.clone());
+                task::spawn(async move {
+                    let mut tx = db.begin_write().await?;
+                    // Every writer has an open transaction before any appends.
+                    barrier.wait().await;
+                    tx.lock_name("sqly_tx_appends").await?;
+                    let seq = append(&mut tx, "sqly_tx_appends").await?;
+                    tx.commit().await?;
+                    Ok::<_, Error>(seq)
+                })
+            })
+            .collect();
+        for writer in writers {
+            numbers.push(
+                timeout(Duration::from_secs(5), writer)
+                    .await
+                    .expect("writer finishes")
+                    .expect("writer")?,
+            );
+        }
+    }
+    numbers.sort_unstable();
+    assert_eq!(numbers, (1..=80).collect::<Vec<i64>>());
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_lock_is_held_until_commit_or_rollback() -> Result<()> {
+    let db = Database::connect(url().as_str()).await?;
+    db.query("DROP TABLE IF EXISTS sqly_tx_named")
+        .execute()
+        .await?;
+    db.query("CREATE TABLE sqly_tx_named (seq BIGINT PRIMARY KEY)")
+        .execute()
+        .await?;
+    // The waiter follows a committed 1, then reuses a rolled-back 3.
+    for (commit, held, next) in [(true, 1, 2), (false, 3, 3)] {
+        let mut holder = db.begin_write().await?;
+        holder.lock_name("sqly_tx_named").await?;
+        assert_eq!(append(&mut holder, "sqly_tx_named").await?, held);
+
+        let mut unrelated = db.begin_write().await?;
+        timeout(
+            Duration::from_secs(5),
+            unrelated.lock_name("sqly_tx_named:other"),
+        )
+        .await
+        .expect("another name is free")?;
+        unrelated.rollback().await?;
+
+        let mut waiting = db.begin_write().await?;
+        let pid = backend_pid(&mut waiting).await?;
+        let waiter = task::spawn(async move {
+            waiting.lock_name("sqly_tx_named").await?;
+            let seq = append(&mut waiting, "sqly_tx_named").await?;
+            waiting.commit().await?;
+            Ok::<_, Error>(seq)
+        });
+        wait_until_blocked(&db, pid).await?;
+        if commit {
+            holder.commit().await?;
+        } else {
+            holder.rollback().await?;
+        }
+        assert_eq!(
+            timeout(Duration::from_secs(5), waiter)
+                .await
+                .expect("lock released")
+                .expect("waiter")?,
+            next
+        );
+    }
     db.close().await;
     Ok(())
 }
@@ -209,7 +326,7 @@ async fn lost_acknowledgement_and_cancelled_commit_can_accompany_committed_write
     Ok(())
 }
 
-async fn open_statements(tx: &mut sqly::Transaction) -> Result<i64> {
+async fn open_statements(tx: &mut Transaction) -> Result<i64> {
     tx.query("SELECT count(*) AS open FROM pg_prepared_statements")
         .fetch_one()
         .await?
@@ -220,7 +337,7 @@ async fn open_statements(tx: &mut sqly::Transaction) -> Result<i64> {
 async fn repeated_statements_reuse_their_prepared_statement() -> Result<()> {
     let db = Database::connect(url().as_str()).await?;
     let mut tx = db.begin_write().await?;
-    let run = async |tx: &mut sqly::Transaction| -> Result<i64> {
+    let run = async |tx: &mut Transaction| -> Result<i64> {
         tx.query("SELECT $1 + 1 AS value")
             .bind(41_i64)
             .fetch_one()

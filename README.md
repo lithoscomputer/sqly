@@ -40,7 +40,7 @@ sqly lets you write your persistence layer once and run it on SQLite or PostgreS
 - Connect through a pool and run parameterized queries with buffered or streamed results.
 - Assemble statements at run time from static SQL fragments and bound values.
 - Map rows and application types through `FromRow`, `Encode`, `Decode`, or a fallible closure.
-- Run explicit write transactions and lock existing rows.
+- Run explicit write transactions and lock existing rows or names you choose.
 - Share a write transaction across store methods with optional task-local scopes.
 - Apply namespaced migrations and adopt an existing migration ledger.
 
