@@ -91,7 +91,9 @@ async fn main() -> sqly::Result<()> {
 `lock_name` waits until no other transaction holds the name, then holds it until commit or rollback. It is also available on the ambient handle inside a write scope. It excludes only transactions that lock the same name, so every writer of the protected data must lock it before reading that data.
 
 - On PostgreSQL it takes a transaction-scoped advisory lock, `pg_advisory_xact_lock(hashtextextended(name, 0))`. Two names can hash to the same 64-bit key; their transactions then wait for each other as if they had locked one name. Names share the database's advisory key space with any advisory locks your application takes itself. A deadlock between transactions that lock names in different orders returns `Contention`.
-- On SQLite it sends no statement. `begin_write` already reserves the only writer, so all write transactions exclude each other whatever names they lock. A database opened read-only reserves no writer, so locking a name there excludes nothing.
+- On SQLite it sends no statement. `begin_write` already reserves the only writer, so all write transactions exclude each other whatever names they lock.
+
+On PostgreSQL, row and named locks wait without a limit unless the server's `lock_timeout` is set, so keep slow work out of a transaction that holds one. Cancelling the wait in Rust, such as with `tokio::time::timeout`, does not stop it on the server: `rollback` and `commit` then block until the lock is granted, while `lock_timeout` ends the wait with `Contention`.
 
 `commit` and `rollback` consume the transaction. Dropping an unfinished transaction discards its connection; connection closure rolls back the work. A database error or cancelled operation makes the transaction rollback-only. Subsequent queries return `TransactionAborted`; committing that state rolls back and returns the same error.
 
