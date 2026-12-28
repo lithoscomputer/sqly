@@ -214,8 +214,8 @@ impl<'a, T> Query<'a, T> {
     }
 }
 impl<T: FromRow> Query<'_, T> {
-    /// Return the first row, or None when empty. Additional rows are ignored;
-    /// this does not check uniqueness. Execution begins when awaited.
+    /// Return the first row, or None when empty. Additional rows are read and
+    /// ignored; this does not check uniqueness. Execution begins when awaited.
     /// Buffered conversion errors do not make a transaction rollback-only.
     pub async fn fetch_optional(self) -> Result<Option<T>> {
         self.run(Mode::Optional)
@@ -226,7 +226,8 @@ impl<T: FromRow> Query<'_, T> {
             .transpose()
     }
     /// Return the first row, or `RowNotFound` when empty. Additional rows are
-    /// ignored; this is not an exactly-one-row assertion. See `fetch_optional`.
+    /// read and ignored; this is not an exactly-one-row assertion. See
+    /// `fetch_optional`.
     pub async fn fetch_one(self) -> Result<T> {
         self.fetch_optional().await?.ok_or(Error::RowNotFound)
     }
